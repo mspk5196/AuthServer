@@ -16,7 +16,7 @@ const sendMail = async ({
 }) => {
   try {
     const result = await emailClient.send({
-      to,
+      to: Array.isArray(to) ? to : [to],
       subject,
       html,
       fromName,

@@ -224,7 +224,7 @@ const createApp = async (req, res) => {
     sendDevEmail({
       to: support_email,
       subject: `Verify Your App Support Email - ${app_name}`,
-      html: buildAppSupportEmailVerificationEmail({ appName: app_name, verificationUrl, supportEmail: process.env.FROM_EMAIL }),
+      html: buildAppSupportEmailVerificationEmail({ appName: app_name, verificationUrl, supportEmail: process.env.SUPPORT_EMAIL || 'authservices.mspk@mspkapps.in' }),
       metadata: { type: 'app_support_email_verification', developerId }
     }).catch(err => console.error('Send verification email error:', err));
 
@@ -1474,7 +1474,7 @@ const updateAppSupportEmail = async (req, res) => {
     sendDevEmail({
       to: support_email,
       subject: `Verify Updated Support Email - ${app.app_name}`,
-      html: buildAppSupportEmailUpdateEmail({ appName: app.app_name, verificationUrl, supportEmail: process.env.FROM_EMAIL }),
+      html: buildAppSupportEmailUpdateEmail({ appName: app.app_name, verificationUrl, supportEmail: process.env.SUPPORT_EMAIL || 'authservices.mspk@mspkapps.in' }),
       metadata: { type: 'app_support_email_update', developerId }
     }).catch(err => console.error('Send verification email error:', err));
 

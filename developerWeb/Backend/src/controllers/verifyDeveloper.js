@@ -6,7 +6,13 @@ const verifyDeveloper = async (req, res) => {
     const { token } = req.query;
     if (!token) return res.status(400).json({ success: false, message: 'Missing token' });
 
-    const decoded = jwt.verify(token, process.env.VERIFY_EMAIL_SECRET || 'your_jwt_secret');
+    const verifySecret = process.env.VERIFY_EMAIL_SECRET;
+    if (!verifySecret) {
+      console.error('VERIFY_EMAIL_SECRET environment variable is not configured');
+      return res.status(500).json({ success: false, message: 'Server configuration error' });
+    }
+
+    const decoded = jwt.verify(token, verifySecret);
     const { id, email } = decoded;
 
     // Activate developer (email_verified is the correct column)

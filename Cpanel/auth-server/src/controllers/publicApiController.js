@@ -6,7 +6,7 @@ const QRCode = require('qrcode');
 const { generateSecret, generateTOTP, verifyTOTP, generateOtpAuthUri, generateBackupCodes, verifyBackupCode } = require('../utils/totp');
 const { isUserMFAEnabled, verifyUserMFA } = require('../utils/mfaHelper');
 
-const { passwordEncryptAES, passwordDecryptAES } = require('../utils/decryptAES');
+const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const {
   buildWelcomeVerificationEmail,
@@ -4399,7 +4399,7 @@ const setupMFAOnboarding = async (req, res) => {
     const user = userRes.rows[0];
 
     const secretBase32 = generateSecret(20);
-    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const encryptedSecret = mfaEncryptAES(secretBase32);
     const otpAuthUri = generateOtpAuthUri(app.app_name || 'MSPK Apps', user.email, secretBase32);
     const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
 
@@ -4458,7 +4458,7 @@ const confirmMFAOnboarding = async (req, res) => {
     }
 
     const pendingEncrypted = settingsRes.rows[0].pending_secret;
-    const secretBase32 = passwordDecryptAES(pendingEncrypted);
+    const secretBase32 = mfaDecryptAES(pendingEncrypted);
 
     const isValid = verifyTOTP(secretBase32, code);
     if (!isValid) {
@@ -4566,7 +4566,7 @@ const setupUserMFA = async (req, res) => {
     const user = userRes.rows[0];
 
     const secretBase32 = generateSecret(20);
-    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const encryptedSecret = mfaEncryptAES(secretBase32);
     const otpAuthUri = generateOtpAuthUri(req.devApp.app_name || 'MSPK Apps', user.email, secretBase32);
     const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
 
@@ -4621,7 +4621,7 @@ const confirmUserMFA = async (req, res) => {
     }
 
     const pendingEncrypted = settingsRes.rows[0].pending_secret;
-    const secretBase32 = passwordDecryptAES(pendingEncrypted);
+    const secretBase32 = mfaDecryptAES(pendingEncrypted);
 
     const isValid = verifyTOTP(secretBase32, code);
     if (!isValid) {

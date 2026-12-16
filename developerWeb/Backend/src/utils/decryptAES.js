@@ -1,39 +1,82 @@
 const crypto = require('crypto');
 
-const SECRET_KEY_PASSWORD = Buffer.from(process.env.AES_SECRET_KEY_PASSWORD || '96FD20C91162FF0D541F9340152820455F7407EA513EE4CC98EC7C5B47B68091', 'hex');
-const IV_PASSWORD = Buffer.from(process.env.AES_IV_PASSWORD || 'EA9015CDDE6C4755792536FF6E6B34AE', 'hex');
+const MFA_V1_PREFIX = 'v1:';
 
-// const SECRET_KEY_GROUP = Buffer.from(process.env.AES_SECRET_KEY_GROUP, 'hex');
-// const IV_GROUP = Buffer.from(process.env.AES_IV_GROUP, 'hex');
+function getPasswordKey() {
+  const keyHex = process.env.AES_SECRET_KEY_PASSWORD;
+  if (!keyHex) {
+    throw new Error('AES_SECRET_KEY_PASSWORD environment variable is required');
+  }
+  const key = Buffer.from(keyHex, 'hex');
+  if (key.length !== 32) {
+    throw new Error('AES_SECRET_KEY_PASSWORD must be 64 hex characters (32 bytes)');
+  }
+  return key;
+}
+
+function getPasswordIv() {
+  const ivHex = process.env.AES_IV_PASSWORD;
+  if (!ivHex) {
+    throw new Error('AES_IV_PASSWORD environment variable is required');
+  }
+  const iv = Buffer.from(ivHex, 'hex');
+  if (iv.length !== 16) {
+    throw new Error('AES_IV_PASSWORD must be 32 hex characters (16 bytes)');
+  }
+  return iv;
+}
 
 function passwordEncryptAES(plain) {
-  const cipher = crypto.createCipheriv('aes-256-cbc', SECRET_KEY_PASSWORD, IV_PASSWORD);
+  const cipher = crypto.createCipheriv('aes-256-cbc', getPasswordKey(), getPasswordIv());
   let enc = cipher.update(plain, 'utf8', 'base64');
   enc += cipher.final('base64');
   return enc;
 }
 
 function passwordDecryptAES(encrypted) {
-  const decipher = crypto.createDecipheriv('aes-256-cbc', SECRET_KEY_PASSWORD, IV_PASSWORD);
+  const decipher = crypto.createDecipheriv('aes-256-cbc', getPasswordKey(), getPasswordIv());
   let dec = decipher.update(encrypted, 'base64', 'utf8');
   dec += decipher.final('utf8');
-  // console.log  console.log(encrypted);
   return dec;
 }
 
-// function groupEncryptAES(plain) {
-//   const cipher = crypto.createCipheriv('aes-256-cbc', SECRET_KEY_GROUP, IV_GROUP);
-//   let enc = cipher.update(String(plain), 'utf8', 'base64');
-//   enc += cipher.final('base64');
-//   return enc;
-// }
+/**
+ * Encrypts an MFA TOTP secret using AES-256-CBC with a fresh random 16-byte IV.
+ * Output format: "v1:<ivHex>:<cipherBase64>"
+ */
+function mfaEncryptAES(plain) {
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-cbc', getPasswordKey(), iv);
+  let enc = cipher.update(plain, 'utf8', 'base64');
+  enc += cipher.final('base64');
+  return `${MFA_V1_PREFIX}${iv.toString('hex')}:${enc}`;
+}
 
-// function groupDecryptAES(encrypted) {
-//   const decipher = crypto.createDecipheriv('aes-256-cbc', SECRET_KEY_GROUP, IV_GROUP);
-//   let dec = decipher.update(encrypted, 'base64', 'utf8');
-//   dec += decipher.final('utf8');
-//   return dec;
-// }
+/**
+ * Decrypts an MFA TOTP secret.
+ * Supports "v1:<ivHex>:<cipherBase64>" and legacy fixed-IV base64 payloads.
+ */
+function mfaDecryptAES(encrypted) {
+  if (typeof encrypted === 'string' && encrypted.startsWith(MFA_V1_PREFIX)) {
+    const parts = encrypted.split(':');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) {
+      throw new Error('Invalid v1 MFA secret payload');
+    }
+    const iv = Buffer.from(parts[1], 'hex');
+    if (iv.length !== 16) {
+      throw new Error('Invalid IV length in v1 MFA secret payload');
+    }
+    const decipher = crypto.createDecipheriv('aes-256-cbc', getPasswordKey(), iv);
+    let dec = decipher.update(parts[2], 'base64', 'utf8');
+    dec += decipher.final('utf8');
+    return dec;
+  }
+  return passwordDecryptAES(encrypted);
+}
 
-module.exports = { passwordEncryptAES, passwordDecryptAES };
-// module.exports = { passwordEncryptAES, passwordDecryptAES, groupEncryptAES, groupDecryptAES };
+module.exports = {
+  passwordEncryptAES,
+  passwordDecryptAES,
+  mfaEncryptAES,
+  mfaDecryptAES
+};

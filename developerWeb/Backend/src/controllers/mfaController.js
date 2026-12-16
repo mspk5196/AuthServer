@@ -3,7 +3,7 @@ const bcrypt = require('bcryptjs');
 const QRCode = require('qrcode');
 const pool = require('../config/db');
 const { generateTokens } = require('../middleware/auth');
-const { passwordEncryptAES, passwordDecryptAES } = require('../utils/decryptAES');
+const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
 const {
   generateSecret,
   verifyTOTP,
@@ -73,7 +73,7 @@ exports.setupMFA = async (req, res) => {
 
     // Generate new TOTP base32 secret
     const secretBase32 = generateSecret();
-    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const encryptedSecret = mfaEncryptAES(secretBase32);
 
     // Generate 8 backup recovery codes
     const { plainCodes, hashedRecords } = await generateBackupCodes(8);
@@ -143,7 +143,7 @@ exports.confirmMFA = async (req, res) => {
     }
 
     const encryptedSecret = settingsRes.rows[0].pending_secret;
-    const secretBase32 = passwordDecryptAES(encryptedSecret);
+    const secretBase32 = mfaDecryptAES(encryptedSecret);
 
     const isValid = verifyTOTP(secretBase32, code);
     if (!isValid) {
@@ -253,7 +253,7 @@ exports.verifyMFALogin = async (req, res) => {
       }
     } else {
       // Default TOTP
-      const secretBase32 = passwordDecryptAES(dev.secret_encrypted);
+      const secretBase32 = mfaDecryptAES(dev.secret_encrypted);
       isCodeValid = verifyTOTP(secretBase32, code);
     }
 
@@ -516,7 +516,7 @@ exports.setupMFAOnboarding = async (req, res) => {
     const dev = devRes.rows[0];
 
     const secretBase32 = generateSecret();
-    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const encryptedSecret = mfaEncryptAES(secretBase32);
     const { plainCodes, hashedRecords } = await generateBackupCodes(8);
 
     try {
@@ -609,7 +609,7 @@ exports.confirmMFAOnboarding = async (req, res) => {
     }
 
     const { pending_secret } = settingsRes.rows[0];
-    const secretBase32 = passwordDecryptAES(pending_secret);
+    const secretBase32 = mfaDecryptAES(pending_secret);
     const isValid = verifyTOTP(secretBase32, code.trim());
 
     if (!isValid) {

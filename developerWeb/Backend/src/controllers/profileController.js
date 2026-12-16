@@ -1,7 +1,7 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
-const { passwordEncryptAES, passwordDecryptAES } = require('../utils/decryptAES');
+const { mfaDecryptAES } = require('../utils/decryptAES');
 const { verifyTOTP, verifyBackupCode } = require('../utils/totp');
 const { sendMail } = require('../utils/mailer');
 const { buildEmailUpdateVerificationEmail, buildPasswordChangedEmail } = require('../templates/emailTemplates');
@@ -127,7 +127,7 @@ const updateProfile = async (req, res) => {
         // Try TOTP
         if (mfaSettings?.secret_encrypted) {
           try {
-            const secretBase32 = passwordDecryptAES(mfaSettings.secret_encrypted);
+            const secretBase32 = mfaDecryptAES(mfaSettings.secret_encrypted);
             isCodeValid = verifyTOTP(secretBase32, providedCode);
           } catch (decryptErr) {
             console.error('Failed to decrypt MFA secret for email change:', decryptErr);

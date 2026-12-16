@@ -1,5 +1,5 @@
 const pool = require('../config/db');
-const { passwordDecryptAES } = require('./decryptAES');
+const { mfaDecryptAES } = require('./decryptAES');
 const { verifyTOTP, verifyBackupCode } = require('./totp');
 
 /**
@@ -50,7 +50,7 @@ const verifyDeveloperMFA = async (developerId, code) => {
   // Try TOTP
   if (secret_encrypted) {
     try {
-      const secretBase32 = passwordDecryptAES(secret_encrypted);
+      const secretBase32 = mfaDecryptAES(secret_encrypted);
       isCodeValid = verifyTOTP(secretBase32, trimmedCode);
     } catch (e) {
       console.error('Error decrypting secret in verifyDeveloperMFA:', e.message);

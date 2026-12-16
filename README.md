@@ -1,35 +1,32 @@
 # AuthServer
 
-> Auth server with OAuth, payments, Docker, CI/CD, and a full developer portal — built from scratch.
+> Multi-tenant authentication, OAuth, MFA, user management, payments, and developer portal platform — built with Express 5, React 19, PostgreSQL, and Redis.
 
 AuthServer is a developer-focused authentication and user management platform. It provides app builders with:
-- Authentication
-- OAuth login
-- User management & profiles
-- Payments
-- Developer portal
-- CI/CD deployment automation
-- Multi-app controls
-
-It aims to be a self-hostable and customizable alternative to modern auth platforms.
+- End-user authentication (email/password, Google OAuth, JWT + refresh tokens)
+- Multi-Factor Authentication (RFC 6238 TOTP + single-use backup codes)
+- App & App Group management with per-app and group-level MFA policies
+- Dynamic JSONB custom user fields and cross-app user merging
+- Developer portal, subscription plans, usage tracking, and Razorpay billing
+- Centralized email delivery via `@mspkapps/email-client`
+- Dockerized local, CI, and production deployments
 
 ---
 
 ## ✨ Features
 
-- 🔐 **Authentication & Sessions**
-- 🛡️ **Multi-Factor Authentication (MFA / 2FA)** (TOTP & Backup Codes with Per-App & Group Policy: `off`, `optional`, `enforced`)
-- 🔑 **OAuth (Google Login)**
-- 👥 **User Management + Merge + Groups**
-- 💸 **Payments Integration**
-- 🧾 **Dynamic JSONB User Fields**
-- 🧰 **Developer Portal UI & Documentation**
-- 🐳 **Dockerized Deployment**
-- 📦 **Redis-backed pipelines**
-- 🔁 **CI/CD (Jenkins)**
-- 📧 **Email Templates + Verification**
-- 🪝 **Public APIs for Apps**
-- 🆔 **Multi-App Support**
+- 🔐 **Authentication & Sessions**: Email/password registration & login, email verification, password reset & change-password links, JWT access tokens, and refresh token rotation.
+- 🛡️ **Multi-Factor Authentication (MFA / 2FA)**:
+  - RFC 6238 TOTP authenticator app support + 8 single-use hashed backup recovery codes.
+  - Per-app and App Group MFA policies (`disabled` / `off`, `optional`, `enforced`) with mandatory onboarding QR setup.
+  - Per-secret random IV AES-256-CBC encryption (`v1:<ivHex>:<cipherBase64>`) for stored TOTP secrets.
+- 🔑 **OAuth (Google Sign-In)**: Google ID token verification, account linking, and optional password setup for Google users.
+- 👥 **User Management, Groups & Merging**: App groups with shared user pools, cross-app user consolidation/merging, and custom JSONB `extra_fields`.
+- 💸 **Plans & Payments**: Razorpay checkout, webhook verification, invoices, and usage-limit enforcement.
+- 📧 **Centralized Email Service**: Uses `@mspkapps/email-client` with HMAC-SHA256 signing, branded HTML templates, and per-app named SMTP profiles.
+- 🪝 **Public & Developer APIs**: Signed API key/secret (`X-API-Key` + `X-Signature` HMAC-SHA256) endpoints consumed directly or via `@mspkapps/auth-client`.
+- 🧰 **Developer Portal & CPanel**: Separate React 19 dashboards for account/billing/MFA management and app/group/user administration.
+- 🐳 **Docker & CI/CD**: Multi-environment Docker Compose configs (`docker/`) and Jenkins pipeline automation.
 
 ---
 
@@ -37,58 +34,27 @@ It aims to be a self-hostable and customizable alternative to modern auth platfo
 
 | Layer | Tech |
 |-------|------|
-| Backend | Node.js / Express |
-| Auth | OAuth / Sessions / Tokens |
-| Infra | Docker / Redis / Jenkins |
-| Database | (Your DB here, if you want to specify) |
-| Email | Templates + Verification |
-| Portal | (Frontend: React? etc. if you want to add) |
-| Deployment | Docker + CI/CD |
+| Backend | Node.js (v18+/v24), Express 5 |
+| Auth & Security | JWT (`jsonwebtoken`), `bcrypt`, `google-auth-library`, HMAC-SHA256, AES-256-CBC (random IV for MFA) |
+| Database | PostgreSQL (`authdb`, JSONB dynamic fields, manual SQL migrations in `Sql/migrations/`) |
+| Cache / Queues | Redis |
+| Email | `@mspkapps/email-client` (HMAC-signed central email service with named SMTP profiles) |
+| Payments | Razorpay (`razorpay` SDK + webhooks) |
+| Frontend / Portals | React 19, Vite 7, Tailwind CSS v4, React Router v7 (`Cpanel/CpanelWeb` & `developerWeb/authServerWeb`) |
+| Deployment | Docker Compose (`docker/`) + Jenkins CI/CD |
 
 ---
 
-## 📸 Screenshots (Coming Soon)
-> This is where I’ll add UI + developer portal screenshots once polished.
+## 🏗️ Architecture & Portals
 
----
-
-## 🗺️ Timeline (Commit-Backed)
-
-AuthServer was built over multiple phases totaling **200+ commits** of iteration.
-
-### **Phase 1 — Foundation (Nov 2–27)**
-- Auth & login flow
-- Plans & CPanel
-- Developer portal groundwork
-
-### **Phase 2 — Infra & Tooling (Nov 27–Dec 14)**
-- Dockerization & Redis setup
-- Developer docs + support email
-- Google Login (OAuth)
-
-### **Phase 3 — Payments + CI/CD (Dec 14–28)**
-- Payments integration
-- Jenkins pipeline
-- Rollbacks + build scripts
-- Dockerized production
-- Email notifications
-
-### **Phase 4 — Product Features (Dec 31–Jan 10)**
-- User groups & merge operations
-- JSONB dynamic user fields
-- Profile update + verification email
-- Access token verification
-- CORS + backend polish
-
-### **Phase 5 — Multi-Factor Authentication & App Security Policies**
-- RFC 6238-compliant Time-Based One-Time Password (TOTP) verification engine
-- High-entropy single-use backup recovery codes
-- Configurable App & App Group MFA policies (`off`, `optional`, `enforced`)
-- Mandatory onboarding flow with interactive QR codes & Base32 secret fallback
-- Complete backend proxy support in `@mspkapps/auth-client` npm package
-- Developer Portal & CPanel security management UI
-
-> Total commits since Dec 25: **240+**
+| Component | Path | Description |
+|-----------|------|-------------|
+| **CPanel & Public Auth API** | `Cpanel/auth-server` | Serves public end-user auth APIs (`/api/v1/:apiKey/auth/*`, `/api/v1/:apiKey/user/*`) and CPanel developer app/group APIs. |
+| **Developer Backend** | `developerWeb/Backend` | Handles developer accounts, MFA, plans, Razorpay billing, feedback threads, and usage cron jobs (`/api/v2/*`). |
+| **CPanel UI** | `Cpanel/CpanelWeb` | React 19 dashboard for managing apps, app groups, MFA policies, users, custom fields, and API credentials. |
+| **Developer Portal UI** | `developerWeb/authServerWeb` | React 19 portal for developer registration/login, 2FA security settings, subscription plans, billing history, and docs. |
+| **SQL Schemas & Migrations** | `Sql/` | Base schemas (`Sql/authdb.sql`, `Sql/schema.sql`) and manual migrations (`Sql/migrations/`). |
+| **Operational Scripts** | `scripts/` | Environment loader (`scripts/load-env.sh`) and manual MFA IV migration (`scripts/migrate-mfa-secrets-iv.js`). |
 
 ---
 
@@ -119,22 +85,39 @@ if (resp.mfa_required) {
 }
 ```
 
----
-
-## 🚧 Roadmap (Upcoming Improvements)
-
-- More customizable settings for developers
-- Granular user permissions
-- Advanced session management
-- Policy controls for apps
-- Enhanced analytics
-- Additional OAuth providers
-- Better portal UI/UX
+See [Docs/MFA_FOR_DEVS.md](Docs/MFA_FOR_DEVS.md), [Docs/DEVELOPER_MFA.md](Docs/DEVELOPER_MFA.md), and [Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md](Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md) for detailed guides.
 
 ---
- 
+
 ## 🏗️ Running Locally
 
 ```sh
 git clone https://github.com/mspk5196/AuthServer.git
 cd AuthServer
+```
+
+1. Configure environment files (`Cpanel/auth-server/.env.local`, `developerWeb/Backend/.env.local`, or `envs/local/`). Required backend secrets include `JWT_SECRET`, `JWT_REFRESH_SECRET`, `VERIFY_EMAIL_SECRET`, `RESET_PASSWORD_SECRET`, `AES_SECRET_KEY_PASSWORD`, `AES_IV_PASSWORD`, `SECRET_ENCRYPTION_KEY`, `MSPK_EMAIL_KEY_ID`, and `MSPK_EMAIL_KEY_SECRET`.
+2. Start PostgreSQL and Redis (or use `docker/docker-compose.local.yml`), and apply any SQL migrations in `Sql/migrations/` manually.
+3. Install dependencies and start each service:
+   ```sh
+   # CPanel & Public API Backend
+   cd Cpanel/auth-server && npm install && npm run dev
+
+   # Developer Portal Backend
+   cd developerWeb/Backend && npm install && npm run dev
+
+   # Frontends
+   cd Cpanel/CpanelWeb && npm install && npm run dev
+   cd developerWeb/authServerWeb && npm install && npm run dev
+   ```
+
+---
+
+## 🧪 Running Tests
+
+Both backend services include unit/integration tests using Node's built-in test runner (`node --test`) covering login, password reset, MFA encryption/TOTP/backup codes, and developer verification:
+
+```sh
+cd Cpanel/auth-server && npm test
+cd developerWeb/Backend && npm test
+```

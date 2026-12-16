@@ -20,6 +20,11 @@ set +a
 # Validate required secrets are present — no silent fallbacks allowed
 REQUIRED_VARS=(
   SECRET_ENCRYPTION_KEY
+  AES_SECRET_KEY_PASSWORD
+  AES_IV_PASSWORD
+  VERIFY_EMAIL_SECRET
+  MSPK_EMAIL_KEY_ID
+  MSPK_EMAIL_KEY_SECRET
 )
 
 for var in "${REQUIRED_VARS[@]}"; do

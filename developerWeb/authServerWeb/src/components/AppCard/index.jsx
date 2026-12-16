@@ -20,7 +20,7 @@ const AppCard = ({ app, onUpdate, onDelete }) => {
     googleIosClientId: app.google_ios_client_id || '',
   });
 
-  const baseUrl = `https://auth.mspkapps.in/${app.developer_username}/${app.name}`;
+  const baseUrl = `https://auth.mspk.in/${app.developer_username}/${app.name}`;
 
   const handleCopy = (text, field) => {
     navigator.clipboard.writeText(text);

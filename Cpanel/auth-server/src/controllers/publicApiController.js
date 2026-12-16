@@ -2,8 +2,12 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const pool = require('../config/db');
+const QRCode = require('qrcode');
+const { generateSecret, generateTOTP, verifyTOTP, generateOtpAuthUri, generateBackupCodes, verifyBackupCode } = require('../utils/totp');
+const { isUserMFAEnabled, verifyUserMFA } = require('../utils/mfaHelper');
+
 const { passwordEncryptAES, passwordDecryptAES } = require('../utils/decryptAES');
-const { sendMail } = require('../utils/mailer');
+const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const {
   buildWelcomeVerificationEmail,
   buildPasswordResetEmail,
@@ -117,6 +121,23 @@ const verifyDeveloperCredentials = async (req, res, next) => {
 };
 
 /**
+ * Encrypt the raw API secret using AES-256-GCM.
+ * Format: "ivHex:authTagHex:cipherHex"
+ */
+function encryptSecret(secret) {
+  const keyHex = process.env.SECRET_ENCRYPTION_KEY;
+  if (!keyHex || keyHex.length !== 64) {
+    throw new Error('SECRET_ENCRYPTION_KEY env var must be set to 64 hex characters (32 bytes).');
+  }
+  const key = Buffer.from(keyHex, 'hex');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = cipher.update(secret, 'utf8', 'hex') + cipher.final('hex');
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted}`;
+}
+
+/**
  * Decrypt an AES-256-GCM encrypted secret stored in the DB.
  * Format of `encrypted`: "ivHex:authTagHex:cipherHex"
  * Requires SECRET_ENCRYPTION_KEY env var (64 hex chars = 32 bytes).
@@ -140,23 +161,15 @@ const HMAC_TIMESTAMP_TOLERANCE_SEC = 300; // ±5 minutes
 /**
  * Middleware to verify app credentials.
  *
- * Supports two modes (auto-detected by presence of X-Signature header):
- *
- * Mode A — HMAC-SHA256 (v0.2+, preferred):
- *   X-API-Key: <apiKey>
- *   X-Timestamp: <unix_seconds>
- *   X-Signature: HMAC-SHA256(secret, "METHOD:pathname:timestamp:body_sha256")
- *   → Secret is NEVER transmitted. Signatures are time-limited (±5 min).
- *
- * Mode B — Legacy hash (v0.1.x, backward compat):
- *   X-API-Key: <apiKey>
- *   X-API-Secret: <rawSecret>   ← still works but less secure
+ * Supports dual-mode authentication:
+ * 1. HMAC-SHA256 (v0.2+) with time-limited signatures when encrypted secret is available.
+ * 2. Automatic backward-compatibility & auto-backfill for existing apps.
  */
 const verifyAppCredentials = async (req, res, next) => {
   try {
     const apiKey = req.params.apiKey || req.headers['x-api-key'];
     const xSignature = req.headers['x-signature'];
-    const isHmacMode = !!xSignature;
+    const apiSecret = req.headers['x-api-secret'];
 
     if (!apiKey) {
       return res.status(401).json({
@@ -166,19 +179,43 @@ const verifyAppCredentials = async (req, res, next) => {
       });
     }
 
-    // ── Mode A: HMAC-SHA256 verification (v0.2+) ──────────────────────────────
-    if (isHmacMode) {
+    // Load app by api_key
+    const result = await pool.query(`
+      SELECT
+        a.*,
+        d.id as developer_id,
+        d.name as developer_name,
+        d.email as developer_email,
+        d.mail_sending_blocked as developer_mail_sending_blocked
+      FROM dev_apps a
+      JOIN developers d ON a.developer_id = d.id
+      WHERE a.api_key = $1
+    `, [apiKey]);
+
+    if (result.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid API credentials',
+        message: 'API key is incorrect'
+      });
+    }
+
+    const app = result.rows[0];
+    let authenticated = false;
+
+    // ── Mode A: HMAC verification (if signature provided and app has encrypted secret)
+    if (xSignature && app.api_secret_encrypted) {
       const xTimestamp = req.headers['x-timestamp'];
 
-      if (!xTimestamp || !xSignature) {
+      if (!xTimestamp) {
         return res.status(401).json({
           success: false,
           error: 'Missing HMAC headers',
-          message: 'X-Timestamp and X-Signature are required when using HMAC mode'
+          message: 'X-Timestamp is required when using HMAC mode'
         });
       }
 
-      // Reject stale/future timestamps — prevents replay attacks
+      // Replay attack check
       const now = Math.floor(Date.now() / 1000);
       const reqTime = parseInt(xTimestamp, 10);
       if (isNaN(reqTime) || Math.abs(now - reqTime) > HMAC_TIMESTAMP_TOLERANCE_SEC) {
@@ -189,139 +226,60 @@ const verifyAppCredentials = async (req, res, next) => {
         });
       }
 
-      // Load app — must have encrypted secret for HMAC mode
-      const result = await pool.query(`
-        SELECT
-          a.*,
-          d.id as developer_id,
-          d.name as developer_name,
-          d.email as developer_email,
-          d.mail_sending_blocked as developer_mail_sending_blocked
-        FROM dev_apps a
-        JOIN developers d ON a.developer_id = d.id
-        WHERE a.api_key = $1
-      `, [apiKey]);
-
-      if (result.rows.length === 0) {
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid API credentials',
-          message: 'API key is incorrect'
-        });
-      }
-
-      const app = result.rows[0];
-
-      if (!app.api_secret_encrypted) {
-        return res.status(401).json({
-          success: false,
-          error: 'HMAC_NOT_SUPPORTED',
-          message: 'This app was created before HMAC signing was supported. Please regenerate your API credentials.'
-        });
-      }
-
-      // Decrypt stored secret and verify HMAC
-      let rawSecret;
       try {
-        rawSecret = decryptSecret(app.api_secret_encrypted);
-      } catch (decryptErr) {
-        console.error('Secret decryption failed:', decryptErr);
-        return res.status(500).json({
-          success: false,
-          error: 'Internal server error',
-          message: 'Failed to verify credentials'
-        });
-      }
+        const rawSecret = decryptSecret(app.api_secret_encrypted);
+        const bodyStr = req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : '';
+        const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
+        const pathname = req.baseUrl + req.path;
+        const message = `${req.method.toUpperCase()}:${pathname}:${xTimestamp}:${bodyHash}`;
+        const expected = crypto.createHmac('sha256', rawSecret).update(message).digest('hex');
 
-      // Reconstruct the exact message the client signed
-      const bodyStr = req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : '';
-      const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
-      const pathname = req.baseUrl + req.path; // e.g. /api/v1/ak_xxx.../auth/login
-      const message = `${req.method.toUpperCase()}:${pathname}:${xTimestamp}:${bodyHash}`;
-      const expected = crypto.createHmac('sha256', rawSecret).update(message).digest('hex');
-
-      // Constant-time comparison to prevent timing attacks
-      let signaturesMatch = false;
-      try {
         const sigBuf = Buffer.from(xSignature, 'hex');
         const expBuf = Buffer.from(expected, 'hex');
-        signaturesMatch = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
-      } catch {
-        signaturesMatch = false;
+        authenticated = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+      } catch (err) {
+        console.error('HMAC verification error:', err.message);
+        authenticated = false;
       }
 
-      if (!signaturesMatch) {
+      if (!authenticated) {
         return res.status(401).json({
           success: false,
           error: 'INVALID_SIGNATURE',
           message: 'Request signature is invalid'
         });
       }
+    } else if (apiSecret) {
+      // ── Mode B: Secret hash verification (legacy or fallback for pre-existing apps)
+      const hashedSecret = crypto.createHash('sha256').update(apiSecret).digest('hex');
+      authenticated = (app.api_secret_hash === hashedSecret);
 
-      // Check plan
-      const planCheck = await pool.query(`
-        SELECT p.features, dpr.is_active, dpr.end_date
-        FROM developer_plan_registrations dpr
-        JOIN dev_plans p ON dpr.plan_id = p.id
-        WHERE dpr.developer_id = $1 AND dpr.is_active = true
-        LIMIT 1
-      `, [app.developer_id]);
-
-      if (planCheck.rows.length === 0) {
-        return res.status(403).json({
+      if (!authenticated) {
+        return res.status(401).json({
           success: false,
-          error: 'Plan inactive',
-          message: 'Developer plan is not active. Please contact the app owner.'
+          error: 'Invalid API credentials',
+          message: 'API key or secret is incorrect'
         });
       }
 
-      req.devApp = app;
-      req.plan = planCheck.rows[0];
-
-      const _trackStart = Date.now();
-      res.on('finish', () => {
-        trackApiCall(app.id, app.developer_id, req, res.statusCode, Date.now() - _trackStart)
-          .catch(err => console.error('API tracking error:', err));
-      });
-
-      return next();
-    }
-
-    // ── Mode B: Legacy SHA-256 hash verification (v0.1.x backward compat) ────
-    const apiSecret = req.headers['x-api-secret'];
-
-    if (!apiSecret) {
+      // Auto-backfill encrypted secret for future HMAC requests if not already saved
+      if (!app.api_secret_encrypted && process.env.SECRET_ENCRYPTION_KEY) {
+        try {
+          const enc = encryptSecret(apiSecret);
+          await pool.query('UPDATE dev_apps SET api_secret_encrypted = $1 WHERE id = $2', [enc, app.id]);
+        } catch (encErr) {
+          console.warn('Auto-backfill encrypted secret notice:', encErr.message);
+        }
+      }
+    } else {
       return res.status(401).json({
         success: false,
         error: 'Missing API credentials',
-        message: 'X-API-Secret header is required (or use HMAC mode with X-Signature)'
+        message: 'Valid API credentials required'
       });
     }
 
-    const hashedSecret = crypto.createHash('sha256').update(apiSecret).digest('hex');
-
-    const result = await pool.query(`
-      SELECT
-        a.*,
-        d.id as developer_id,
-        d.name as developer_name,
-        d.email as developer_email,
-        d.mail_sending_blocked as developer_mail_sending_blocked
-      FROM dev_apps a
-      JOIN developers d ON a.developer_id = d.id
-      WHERE a.api_key = $1 AND a.api_secret_hash = $2
-    `, [apiKey, hashedSecret]);
-
-    if (result.rows.length === 0) {
-      return res.status(401).json({
-        success: false,
-        error: 'Invalid API credentials',
-        message: 'API key or secret is incorrect'
-      });
-    }
-
-    const app = result.rows[0];
-
+    // Check if developer's plan is active
     const planCheck = await pool.query(`
       SELECT p.features, dpr.is_active, dpr.end_date
       FROM developer_plan_registrations dpr
@@ -356,7 +314,6 @@ const verifyAppCredentials = async (req, res, next) => {
       message: 'Failed to verify API credentials'
     });
   }
-
 };
 
 /**
@@ -501,7 +458,8 @@ const verifyAccessToken = async (req, res) => {
         id: user.id,
         email: user.email,
         name: user.name,
-        username: user.username
+        username: user.username,
+        extra: user.extra
       },
       token: {
         app_id: decoded.appId,
@@ -597,24 +555,32 @@ const registerUser = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // Prepare allowed extra fields (filter against app.extra_fields metadata)
-    const extraMeta = app.extra_fields || [];
+    // Prepare extra fields (supports `extra` or `extra_fields` as object or string, and top-level fields)
+    const extraMeta = Array.isArray(app.extra_fields) ? app.extra_fields : [];
     let allowedExtra = {};
-    const coreKeys = new Set(['email', 'password', 'name', 'username', 'extra']);
-    // Accept both `extra: { ... }` and top-level keys matching defined extra fields
-    if (extra && typeof extra === 'object') {
-      for (const k of Object.keys(extra)) {
-        if (coreKeys.has(k)) continue; // never store core fields in extra
-        if (extraMeta.find(f => f.name === k)) {
-          allowedExtra[k] = extra[k];
-        }
+    const coreKeys = new Set(['email', 'password', 'name', 'username', 'extra', 'extra_fields']);
+
+    let incomingExtra = req.body.extra !== undefined ? req.body.extra : req.body.extra_fields;
+    if (typeof incomingExtra === 'string') {
+      try {
+        incomingExtra = JSON.parse(incomingExtra);
+      } catch (_) {
+        incomingExtra = {};
       }
     }
+
+    if (incomingExtra && typeof incomingExtra === 'object' && !Array.isArray(incomingExtra)) {
+      for (const k of Object.keys(incomingExtra)) {
+        if (coreKeys.has(k)) continue;
+        allowedExtra[k] = incomingExtra[k];
+      }
+    }
+
     for (const k of Object.keys(req.body || {})) {
       if (coreKeys.has(k)) continue;
       // skip if already captured from `extra` object
       if (Object.prototype.hasOwnProperty.call(allowedExtra, k)) continue;
-      if (extraMeta.find(f => f.name === k)) {
+      if (extraMeta.length === 0 || extraMeta.find(f => f.name === k)) {
         allowedExtra[k] = req.body[k];
       }
     }
@@ -647,10 +613,13 @@ const registerUser = async (req, res) => {
     // Send verification email (non-blocking)
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-email?token=${verificationToken}`;
 
-    sendMail({
+    sendAppUserEmail({
       to: email,
       subject: 'Verify Your Email',
       html: buildWelcomeVerificationEmail({ appName: app.app_name, verificationUrl, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, event: 'welcome_verification' }
     }).catch(err => console.error('Send verification email error:', err));
 
     // Determine access token TTL (per-app override, then env fallback, then default 7 days)
@@ -695,6 +664,86 @@ const registerUser = async (req, res) => {
 /**
  * Login user with email/password
  */
+
+/**
+ * Helper to issue JWT access & refresh tokens upon successful login / MFA verification
+ */
+
+/**
+ * Helper to extract Bearer or UserToken from Authorization header
+ */
+const extractUserToken = (req) => {
+  const authHeader = req.headers['authorization'];
+  if (!authHeader) return null;
+  if (authHeader.startsWith('Bearer ')) return authHeader.substring(7).trim();
+  if (authHeader.startsWith('UserToken ')) return authHeader.substring(10).trim();
+  return null;
+};
+
+const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
+  // Update last login
+  await pool.query('UPDATE users SET last_login = NOW() WHERE id = $1', [user.id]);
+
+  // Log login history
+  await pool.query(`
+    INSERT INTO user_login_history (
+      user_id, app_id, login_method, ip_address, user_agent, login_time, created_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, NOW(), NOW()
+    )
+  `, [user.id, app.id, loginMethod, req.ip, req.headers['user-agent']]);
+
+  const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
+
+  const accessToken = jwt.sign(
+    { userId: user.id, appId: app.id, email: user.email },
+    process.env.JWT_SECRET,
+    { expiresIn: ttl }
+  );
+
+  const refreshTtlSec = 30 * 24 * 60 * 60;
+  const refreshToken = jwt.sign(
+    { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+    process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+    { expiresIn: refreshTtlSec }
+  );
+
+  await pool.query(`
+    INSERT INTO user_refresh_tokens (user_id, app_id, token, expires_at, created_at)
+    VALUES ($1, $2, $3, NOW() + INTERVAL '30 days', NOW())
+  `, [user.id, app.id, refreshToken]).catch(e => console.warn('Failed to insert user_refresh_token:', e.message));
+
+  let userExtra = user.extra;
+  if (typeof userExtra === 'string') {
+    try { userExtra = JSON.parse(userExtra); } catch (_) { userExtra = {}; }
+  } else if (!userExtra || typeof userExtra !== 'object') {
+    userExtra = {};
+  }
+
+  return {
+    access_token: accessToken,
+    accessToken,
+    user_token: accessToken,
+    refresh_token: refreshToken,
+    refreshToken,
+    expires_in: ttl,
+    expiresIn: ttl,
+    token_type: 'Bearer',
+    user: {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      username: user.username,
+      email_verified: user.email_verified,
+      google_linked: user.google_linked,
+      mfa_enabled: !!user.mfa_enabled,
+      last_login: new Date(),
+      login_method: loginMethod,
+      extra: userExtra
+    }
+  };
+};
+
 const loginUser = async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -821,6 +870,37 @@ const loginUser = async (req, res) => {
       });
     }
 
+    // Check MFA Policy for App
+    const mfaPolicy = app.mfa_policy || 'optional';
+    if (mfaPolicy !== 'disabled') {
+      if (user.mfa_enabled) {
+        const mfaToken = jwt.sign(
+          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_challenge' },
+          process.env.JWT_SECRET,
+          { expiresIn: '5m' }
+        );
+        return res.json({
+          success: true,
+          mfa_required: true,
+          mfa_token: mfaToken,
+          methods: ['totp', 'backup_code'],
+          message: 'Two-factor authentication required'
+        });
+      } else if (mfaPolicy === 'enforced') {
+        const mfaToken = jwt.sign(
+          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_onboarding' },
+          process.env.JWT_SECRET,
+          { expiresIn: '15m' }
+        );
+        return res.json({
+          success: true,
+          mfa_setup_required: true,
+          mfa_token: mfaToken,
+          message: 'Two-factor authentication setup is required for this application'
+        });
+      }
+    }
+
     // Update last login
     await pool.query(
       'UPDATE users SET last_login = NOW() WHERE id = $1',
@@ -846,6 +926,20 @@ const loginUser = async (req, res) => {
       { expiresIn: ttl }
     );
 
+    // Generate refresh token (30 days)
+    const refreshTtlSec = 30 * 24 * 60 * 60;
+    const refreshToken = jwt.sign(
+      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshTtlSec }
+    );
+
+    // Save refresh token to user_refresh_tokens
+    await pool.query(`
+      INSERT INTO user_refresh_tokens (user_id, app_id, token, expires_at, created_at)
+      VALUES ($1, $2, $3, NOW() + INTERVAL '30 days', NOW())
+    `, [user.id, app.id, refreshToken]).catch(e => console.warn('Failed to insert user_refresh_token:', e.message));
+
     res.json({
       success: true,
       message: 'Login successful',
@@ -862,6 +956,7 @@ const loginUser = async (req, res) => {
           extra: user.extra || {}
         },
         access_token: accessToken,
+        refresh_token: refreshToken,
         token_type: 'Bearer',
         expires_in: ttl
       }
@@ -953,7 +1048,7 @@ const getUserProfile = async (req, res) => {
 
     // Get user info
     const result = await pool.query(
-      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra FROM users WHERE id = $1 AND app_id = $2',
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra, mfa_enabled FROM users WHERE id = $1 AND app_id = $2',
       [decoded.userId, req.devApp.id]
     );
 
@@ -978,9 +1073,16 @@ const getUserProfile = async (req, res) => {
       editable.extra[f.name] = !!f.editable_by_user;
     }
 
+    const userData = { ...result.rows[0] };
+    if (typeof userData.extra === 'string') {
+      try { userData.extra = JSON.parse(userData.extra); } catch (_) { userData.extra = {}; }
+    } else if (!userData.extra || typeof userData.extra !== 'object') {
+      userData.extra = {};
+    }
+
     res.json({
       success: true,
-      data: result.rows[0],
+      data: userData,
       editable
     });
 
@@ -1048,10 +1150,13 @@ const requestPasswordReset = async (req, res) => {
 
     // Send reset email
     const resetUrl = `${process.env.BACKEND_URL}/api/v1/auth/reset-password?token=${resetToken}`;
-    sendMail({
+    sendAppUserEmail({
       to: email,
       subject: 'Reset Your Password',
       html: buildPasswordResetEmail({ name: user.name, resetUrl, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'password_reset_link' }
     }).catch(err => console.error('Send reset email error:', err));
 
     res.json({
@@ -1096,7 +1201,7 @@ const requestChangePasswordLink = async (req, res) => {
 
     // Find user
     const result = await pool.query(
-      'SELECT id, email, name, password_hash FROM users WHERE app_id = $1 AND email = $2',
+      'SELECT id, email, name, password_hash, mfa_enabled FROM users WHERE app_id = $1 AND email = $2',
       [app.id, email.toLowerCase()]
     );
 
@@ -1124,10 +1229,13 @@ const requestChangePasswordLink = async (req, res) => {
 
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-change-password?token=${verificationToken}`;
 
-    sendMail({
+    sendAppUserEmail({
       to: user.email,
       subject: 'Change your password',
       html: buildChangePasswordLinkEmail({ appName: app.app_name, name: user.name, verificationUrl, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'change_password_link' }
     }).catch(err => console.error('Send change password link email error:', err));
 
 
@@ -1140,62 +1248,41 @@ const requestChangePasswordLink = async (req, res) => {
     console.error('Request change password link error:', error);
     res.status(500).json({
       success: false,
-      error: 'Request failed',
-      message: 'Failed to send change password link'
+      error: 'Operation failed',
+      message: 'Failed to request change password link'
     });
   }
 };
 
 /**
- * Change password (requires current password)
+ * Change password directly with access token (POST)
  */
 const changePassword = async (req, res) => {
   try {
-    const { email } = req.body;
+    const { current_password, new_password } = req.body;
+    const user = req.user;
     const app = req.devApp;
-    const authHeader = req.headers['authorization'];
 
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        success: false,
-        error: 'Unauthorized',
-        message: 'Access token is required'
-      });
-    }
-
-    if (!email) {
+    if (!current_password || !new_password) {
       return res.status(400).json({
         success: false,
         error: 'Validation error',
-        message: 'Email is required'
+        message: 'Current password and new password are required'
       });
     }
 
-
-
-    const token = authHeader.substring(7);
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    // Get user
-    const result = await pool.query(
-      'SELECT id, email, password_hash FROM users WHERE id = $1 AND app_id = $2',
-      [decoded.userId, app.id]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({
+    if (new_password.length < 8) {
+      return res.status(400).json({
         success: false,
-        error: 'User not found',
-        message: 'User does not exist'
+        error: 'Validation error',
+        message: 'New password must be at least 8 characters long'
       });
     }
-
-    const user = result.rows[0];
 
     // Verify current password
-    const isPasswordValid = await bcrypt.compare(current_password, user.password_hash);
-    if (!isPasswordValid) {
-      return res.status(401).json({
+    const isCurrentPasswordValid = await bcrypt.compare(current_password, user.password_hash);
+    if (!isCurrentPasswordValid) {
+      return res.status(400).json({
         success: false,
         error: 'Invalid password',
         message: 'Current password is incorrect'
@@ -1221,10 +1308,13 @@ const changePassword = async (req, res) => {
       [hashedPassword, user.id]
     );
 
-    sendMail({
+    sendAppUserEmail({
       to: user.email,
       subject: 'Account password changed successfully',
       html: buildPasswordChangedEmail({ appName: app.app_name, changedAt: new Date().toLocaleString(), supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'password_changed_confirm' }
     }).catch(err => console.error('Send verification email error:', err));
 
     res.json({
@@ -1321,10 +1411,13 @@ const resendVerification = async (req, res) => {
 
     // Send verification email
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-email?token=${verificationToken}`;
-    sendMail({
+    sendAppUserEmail({
       to: email,
       subject: 'Verify Your Email',
       html: buildEmailVerificationEmail({ name: user.name, verificationUrl, verifyPurpose, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'resend_verification' }
     }).catch(err => console.error('Send verification email error:', err));
 
     res.json({
@@ -1672,7 +1765,7 @@ const completePasswordReset = async (req, res) => {
 
     // Find valid reset token and get current password
     const result = await pool.query(`
-      SELECT pr.id, pr.user_id, u.password_hash, u.email, u.app_id, a.app_name, a.support_email
+      SELECT pr.id, pr.user_id, u.password_hash, u.email, u.app_id, a.*
       FROM password_resets pr
       JOIN users u ON pr.user_id = u.id
       JOIN dev_apps a ON u.app_id = a.id
@@ -1689,14 +1782,18 @@ const completePasswordReset = async (req, res) => {
 
     const resetRecord = result.rows[0];
 
-    // Log old password to history
-    await pool.query(`
-      INSERT INTO user_password_history (
-        user_id, old_password_hash, changed_at
-      ) VALUES (
-        $1, $2, NOW()
-      )
-    `, [resetRecord.user_id, resetRecord.password_hash]);
+    // Log old password to history (best effort)
+    try {
+      await pool.query(`
+        INSERT INTO user_password_history (
+          user_id, old_password_hash, changed_at
+        ) VALUES (
+          $1, $2, NOW()
+        )
+      `, [resetRecord.user_id, resetRecord.password_hash]);
+    } catch (histErr) {
+      console.warn('Could not record user_password_history:', histErr.message);
+    }
 
     // Hash new password (use trimmed version)
     const salt = await bcrypt.genSalt(10);
@@ -1720,10 +1817,13 @@ const completePasswordReset = async (req, res) => {
       [resetRecord.user_id]
     );
 
-    sendMail({
+    sendAppUserEmail({
       to: resetRecord.email,
       subject: 'Account password changed successfully',
       html: buildPasswordChangedEmail({ appName: resetRecord.app_name, changedAt: new Date().toLocaleString(), supportEmail: resetRecord.support_email }),
+      fromName: resetRecord.app_name,
+      smtpProfileName: resetRecord.email_smtp_profile_name || 'default',
+      metadata: { appId: resetRecord.app_id, appName: resetRecord.app_name, event: 'reset_password_completed' }
     }).catch(err => console.error('Send verification email error:', err));
 
     res.json({
@@ -1788,10 +1888,13 @@ const deleteAccount = async (req, res) => {
     // Send verification email (non-blocking)
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-delete-email?token=${verificationToken}`;
 
-    sendMail({
+    sendAppUserEmail({
       to: email,
       subject: 'Delete Your Account',
       html: buildDeleteAccountEmail({ appName: app.app_name, verificationUrl, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'delete_account_request' }
     }).catch(err => console.error('Send verification email error:', err));
 
     // Soft delete: mark as deleted (recommended for data retention/compliance)
@@ -1867,11 +1970,16 @@ const verifyDeleteEmail = async (req, res) => {
 
     const verification = result.rows[0];
 
-    const appData = await pool.query(
-      'SELECT app_name, support_email FROM dev_apps WHERE id = $1',
-      [verification.app_id]
-    );
-    const app = appData.rows[0];
+    let app = { app_name: 'your app', support_email: '' };
+    try {
+      const appData = await pool.query('SELECT * FROM dev_apps WHERE id = $1', [verification.app_id]);
+      if (appData.rows.length > 0) app = appData.rows[0];
+    } catch (_) {
+      try {
+        const fallback = await pool.query('SELECT app_name, support_email FROM dev_apps WHERE id = $1', [verification.app_id]);
+        if (fallback.rows.length > 0) app = fallback.rows[0];
+      } catch (__) {}
+    }
 
     const user_result = await pool.query(
       'SELECT id, name, username, email, created_at, password_hash, google_linked FROM users WHERE app_id = $1 AND id = $2',
@@ -2283,10 +2391,13 @@ const verifyDeleteEmail = async (req, res) => {
     await pool.query('DELETE FROM user_login_history WHERE user_id = $1', [user.id]);
     await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
-    sendMail({
+    sendAppUserEmail({
       to: user.email,
       subject: 'Account deleted successfully',
       html: buildAccountDeletedEmail({ appName: app.app_name, deletedAt: new Date().toLocaleString(), supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id || verification.app_id, appName: app.app_name, userId: user.id, event: 'account_deleted_confirm' }
     }).catch(err => console.error('Send deletion confirmation email error:', err));
 
     res.json({
@@ -2342,13 +2453,33 @@ const googleAuth = async (req, res) => {
 
       googleUser = await response.json();
 
-      // Verify the token is for this app's client ID (if configured)
-      if (app.google_client_id && googleUser.aud !== app.google_client_id) {
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid token',
-          message: 'Token is not for this application'
+      // Collect all authorized Google Client IDs for this app (Web, Android, iOS, etc.)
+      const allowedClientIds = new Set();
+      if (app.google_client_id) allowedClientIds.add(String(app.google_client_id).trim());
+      if (app.google_android_client_id) allowedClientIds.add(String(app.google_android_client_id).trim());
+      if (app.google_ios_client_id) allowedClientIds.add(String(app.google_ios_client_id).trim());
+
+      let extraCids = app.google_client_ids;
+      if (typeof extraCids === 'string') {
+        try { extraCids = JSON.parse(extraCids); } catch (_) { extraCids = []; }
+      }
+      if (Array.isArray(extraCids)) {
+        extraCids.forEach(cid => {
+          if (typeof cid === 'string' && cid.trim()) allowedClientIds.add(cid.trim());
         });
+      }
+
+      // Verify the token is for one of this app's authorized client IDs (if any configured)
+      if (allowedClientIds.size > 0) {
+        const audMatch = googleUser.aud && allowedClientIds.has(googleUser.aud);
+        const azpMatch = googleUser.azp && allowedClientIds.has(googleUser.azp);
+        if (!audMatch && !azpMatch) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid token',
+            message: 'Google token is not authorized for this application'
+          });
+        }
       }
 
     } catch (error) {
@@ -2395,19 +2526,28 @@ const googleAuth = async (req, res) => {
 
       } else {
         // Create new user
+        let googleExtra = req.body.extra !== undefined ? req.body.extra : req.body.extra_fields;
+        if (typeof googleExtra === 'string') {
+          try { googleExtra = JSON.parse(googleExtra); } catch (_) { googleExtra = {}; }
+        }
+        if (!googleExtra || typeof googleExtra !== 'object' || Array.isArray(googleExtra)) {
+          googleExtra = {};
+        }
+
         const insertResult = await pool.query(`
           INSERT INTO users (
             app_id, email, name, google_id, google_linked,
-            email_verified, is_blocked, created_at, updated_at
+            email_verified, is_blocked, extra, created_at, updated_at
           ) VALUES (
-            $1, $2, $3, $4, true, true, false, NOW(), NOW()
+            $1, $2, $3, $4, true, true, false, $5::jsonb, NOW(), NOW()
           )
-          RETURNING id, email, name, username, google_id, google_linked, email_verified, created_at
+          RETURNING id, email, name, username, google_id, google_linked, email_verified, extra, created_at
         `, [
           app.id,
           googleUser.email?.toLowerCase(),
           googleUser.name,
-          googleUser.sub
+          googleUser.sub,
+          JSON.stringify(googleExtra)
         ]);
 
         user = insertResult.rows[0];
@@ -2433,10 +2573,13 @@ const googleAuth = async (req, res) => {
         // Send verification email
         const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-email-set-password-google-user?token=${verificationToken}`;
 
-        sendMail({
+        sendAppUserEmail({
           to: googleUser.email?.toLowerCase(),
           subject: 'Welcome to ' + app.app_name,
           html: buildGoogleUserWelcomeEmail({ appName: app.app_name, email: googleUser.email?.toLowerCase(), verificationUrl, name: googleUser.name, supportEmail: app.support_email }),
+          fromName: app.app_name,
+          smtpProfileName: app.email_smtp_profile_name || 'default',
+          metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'google_user_welcome' }
         }).catch(err => console.error('Send welcome email error:', err));
 
       }
@@ -2451,6 +2594,37 @@ const googleAuth = async (req, res) => {
         error: 'Account blocked',
         message: 'Your account has been blocked. Please contact support.'
       });
+    }
+
+    // Check MFA Policy for App
+    const googleMfaPolicy = app.mfa_policy || 'optional';
+    if (googleMfaPolicy !== 'disabled') {
+      if (user.mfa_enabled) {
+        const mfaToken = jwt.sign(
+          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_challenge' },
+          process.env.JWT_SECRET,
+          { expiresIn: '5m' }
+        );
+        return res.json({
+          success: true,
+          mfa_required: true,
+          mfa_token: mfaToken,
+          methods: ['totp', 'backup_code'],
+          message: 'Two-factor authentication required'
+        });
+      } else if (googleMfaPolicy === 'enforced') {
+        const mfaToken = jwt.sign(
+          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_onboarding' },
+          process.env.JWT_SECRET,
+          { expiresIn: '15m' }
+        );
+        return res.json({
+          success: true,
+          mfa_setup_required: true,
+          mfa_token: mfaToken,
+          message: 'Two-factor authentication setup is required for this application'
+        });
+      }
     }
 
     // Update last login
@@ -2478,6 +2652,20 @@ const googleAuth = async (req, res) => {
       { expiresIn: ttl }
     );
 
+    // Generate refresh token (30 days)
+    const refreshTtlSec = 30 * 24 * 60 * 60;
+    const refreshToken = jwt.sign(
+      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshTtlSec }
+    );
+
+    // Save refresh token to user_refresh_tokens
+    await pool.query(`
+      INSERT INTO user_refresh_tokens (user_id, app_id, token, expires_at, created_at)
+      VALUES ($1, $2, $3, NOW() + INTERVAL '30 days', NOW())
+    `, [user.id, app.id, refreshToken]).catch(e => console.warn('Failed to insert user_refresh_token:', e.message));
+
     res.json({
       success: true,
       message: isNewUser ? 'Account created successfully' : 'Login successful',
@@ -2494,6 +2682,7 @@ const googleAuth = async (req, res) => {
           extra: user.extra || {}
         },
         access_token: accessToken,
+        refresh_token: refreshToken,
         token_type: 'Bearer',
         expires_in: ttl,
         is_new_user: isNewUser
@@ -2574,10 +2763,13 @@ const setPasswordGoogleUser = async (req, res) => {
 
     // Send verification email
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/auth/verify-email-set-password-google-user?token=${verificationToken}`;
-    sendMail({
+    sendAppUserEmail({
       to: email,
       subject: 'Link to set your password',
       html: buildSetPasswordGoogleUserEmail({ appName: app.app_name, name: user.name, verificationUrl, supportEmail: app.support_email }),
+      fromName: app.app_name,
+      smtpProfileName: app.email_smtp_profile_name || 'default',
+      metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'set_password_google_user' }
     }).catch(err => console.error('Send set password email error:', err));
 
     res.json({
@@ -2660,7 +2852,7 @@ const verifyEmailSetPasswordGoogleUser = async (req, res) => {
 
       // Get user and app details
       const userRes = await pool.query(
-        'SELECT u.id, u.email, u.password_hash, a.app_name, a.support_email FROM users u JOIN dev_apps a ON u.app_id = a.id WHERE u.id = $1 AND u.app_id = $2',
+        'SELECT u.id, u.email, u.password_hash, a.* FROM users u JOIN dev_apps a ON u.app_id = a.id WHERE u.id = $1 AND u.app_id = $2',
         [verification.user_id, verification.app_id]
       );
 
@@ -2695,10 +2887,13 @@ const verifyEmailSetPasswordGoogleUser = async (req, res) => {
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
       // Send confirmation email
-      sendMail({
+      sendAppUserEmail({
         to: user.email,
         subject: 'Password linked to your account',
         html: buildPasswordSetConfirmationEmail({ changedAt: new Date().toLocaleString(), supportEmail: user.support_email }),
+        fromName: user.app_name,
+        smtpProfileName: user.email_smtp_profile_name || 'default',
+        metadata: { appId: verification.app_id, appName: user.app_name, userId: user.id, event: 'password_linked_google_user' }
       }).catch(err => console.error('Send password setup confirmation email error:', err));
 
       return res.json({
@@ -2874,7 +3069,7 @@ const verifyEmailSetPasswordGoogleUser = async (req, res) => {
  */
 const verifyChangePassword = async (req, res) => {
   try {
-    const { token } = req.query;
+    const token = req.query.token || (req.body && req.body.token);
     const method = req.method;
 
     if (!token) {
@@ -2896,10 +3091,12 @@ const verifyChangePassword = async (req, res) => {
       `);
     }
 
+    const cleanToken = typeof token === 'string' ? token.trim() : '';
+
     const result = await pool.query(`
       SELECT * FROM user_email_verifications
-      WHERE token = $1 AND expires_at > NOW() AND used = false AND verify_type = 'Password change'
-    `, [token]);
+      WHERE token = $1 AND expires_at > NOW() AND used = false AND (verify_type::text ILIKE 'Password change' OR verify_type::text ILIKE 'Change Password')
+    `, [cleanToken]);
 
     if (result.rows.length === 0) {
       return res.status(400).send(`
@@ -2922,12 +3119,23 @@ const verifyChangePassword = async (req, res) => {
 
     const verification = result.rows[0];
 
-    const appData = await pool.query('SELECT app_name, support_email FROM dev_apps WHERE id = $1', [verification.app_id]);
-    const app = appData.rows[0] || { app_name: 'your app' };
+    let app = { app_name: 'your app', support_email: '' };
+    try {
+      const appData = await pool.query('SELECT * FROM dev_apps WHERE id = $1', [verification.app_id]);
+      if (appData.rows.length > 0) {
+        app = appData.rows[0];
+      }
+    } catch (appErr) {
+      console.warn('verifyChangePassword dev_apps query warning:', appErr.message);
+      try {
+        const fallback = await pool.query('SELECT app_name, support_email FROM dev_apps WHERE id = $1', [verification.app_id]);
+        if (fallback.rows.length > 0) app = fallback.rows[0];
+      } catch (_) {}
+    }
 
     const userRes = await pool.query(
-      'SELECT id, email, name, password_hash FROM users WHERE id = $1 AND app_id = $2',
-      [verification.user_id, verification.app_id]
+      'SELECT id, email, name, password_hash FROM users WHERE id = $1',
+      [verification.user_id]
     );
 
     if (userRes.rows.length === 0) {
@@ -2950,8 +3158,9 @@ const verifyChangePassword = async (req, res) => {
     }
 
     const user = userRes.rows[0];
+    const hasExistingPassword = !!user.password_hash;
 
-    // Handle POST: verify current password, set new password
+    // Handle POST: verify current password (if user already has one), set new password
     if (method === 'POST') {
       let { current_password, new_password, password, confirmPassword } = req.body || {};
       // Support both field names
@@ -2961,11 +3170,19 @@ const verifyChangePassword = async (req, res) => {
       if (typeof new_password === 'string') new_password = new_password.trim().replace(/[\n\r\t]/g, '');
       if (typeof confirmPassword === 'string') confirmPassword = confirmPassword.trim().replace(/[\n\r\t]/g, '');
 
-      if (!current_password || !new_password) {
+      if (!new_password) {
         return res.status(400).json({
           success: false,
           error: 'Validation error',
-          message: 'Current password and new password are required'
+          message: 'New password is required'
+        });
+      }
+
+      if (hasExistingPassword && !current_password) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation error',
+          message: 'Current password is required'
         });
       }
 
@@ -2985,28 +3202,28 @@ const verifyChangePassword = async (req, res) => {
         });
       }
 
-      if (!user.password_hash) {
-        return res.status(400).json({
-          success: false,
-          error: 'No existing password',
-          message: 'No password is set for this account. Use the set password option.'
-        });
+      if (hasExistingPassword) {
+        const valid = await bcrypt.compare(current_password, user.password_hash);
+        if (!valid) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid password',
+            message: 'Current password is incorrect'
+          });
+        }
       }
 
-      const valid = await bcrypt.compare(current_password, user.password_hash);
-      if (!valid) {
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid password',
-          message: 'Current password is incorrect'
-        });
+      // Log old password (best effort)
+      if (user.password_hash) {
+        try {
+          await pool.query(`
+            INSERT INTO user_password_history (user_id, old_password_hash, changed_at)
+            VALUES ($1, $2, NOW())
+          `, [user.id, user.password_hash]);
+        } catch (histErr) {
+          console.warn('Could not insert to user_password_history:', histErr.message);
+        }
       }
-
-      // Log old password
-      await pool.query(`
-        INSERT INTO user_password_history (user_id, old_password_hash, changed_at)
-        VALUES ($1, $2, NOW())
-      `, [user.id, user.password_hash]);
 
       const salt = await bcrypt.genSalt(10);
       const hashed = await bcrypt.hash(new_password, salt);
@@ -3015,10 +3232,13 @@ const verifyChangePassword = async (req, res) => {
 
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
-      sendMail({
+      sendAppUserEmail({
         to: user.email,
         subject: 'Password changed successfully',
         html: buildPasswordChangedEmail({ appName: app.app_name, changedAt: new Date().toLocaleString(), supportEmail: app.support_email }),
+        fromName: app.app_name,
+        smtpProfileName: app.email_smtp_profile_name || 'default',
+        metadata: { appId: verification.app_id, appName: app.app_name, userId: user.id, event: 'password_changed_confirm' }
       }).catch(err => console.error('Send change password confirmation email error:', err));
 
       return res.json({ success: true, message: 'Password changed successfully.' });
@@ -3029,7 +3249,7 @@ const verifyChangePassword = async (req, res) => {
       <!DOCTYPE html>
       <html>
       <head>
-        <title>Change Password - ${app.app_name}</title>
+        <title>Change Password - ${app.app_name || 'App'}</title>
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <style>
           * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -3052,20 +3272,22 @@ const verifyChangePassword = async (req, res) => {
       <body>
         <div class="container">
           <h2>Change Your Password</h2>
-          <p class="subtitle">Enter your current and new password</p>
+          <p class="subtitle">${hasExistingPassword ? 'Enter your current and new password' : 'Set a new password for your account'}</p>
           <div id="message" class="message"></div>
           <form id="changeForm" method="POST">
+            <input type="hidden" name="token" value="${cleanToken}">
+            ${hasExistingPassword ? `
             <div class="form-group">
               <label for="current_password">Current Password</label>
               <input type="password" id="current_password" name="current_password" required autocomplete="current-password" placeholder="Enter current password">
-            </div>
+            </div>` : ''}
             <div class="form-group">
               <label for="new_password">New Password</label>
-              <input type="password" id="new_password" name="new_password" required autocomplete="new-password" placeholder="Enter new password">
+              <input type="password" id="new_password" name="new_password" required minlength="6" autocomplete="new-password" placeholder="Enter new password">
             </div>
             <div class="form-group">
               <label for="confirmPassword">Confirm New Password</label>
-              <input type="password" id="confirmPassword" name="confirmPassword" required placeholder="Confirm new password">
+              <input type="password" id="confirmPassword" name="confirmPassword" required minlength="6" placeholder="Confirm new password">
             </div>
             <button type="submit" class="btn" id="submitBtn">Change Password</button>
           </form>
@@ -3080,19 +3302,35 @@ const verifyChangePassword = async (req, res) => {
           function showMessage(text, type) { message.textContent = text; message.className = 'message ' + type; message.style.display = 'block'; }
           form.addEventListener('submit', async (e) => {
             e.preventDefault();
-            const current_password = currentEl.value;
+            const current_password = currentEl ? currentEl.value : '';
             const new_password = newEl.value;
             const confirmPassword = confirmEl.value;
-            if (!current_password || !new_password) { showMessage('Current password and new password are required', 'error'); return; }
+            if (${hasExistingPassword} && !current_password) { showMessage('Current password is required', 'error'); return; }
+            if (!new_password) { showMessage('New password is required', 'error'); return; }
             if (new_password.length < 6) { showMessage('New password must be at least 6 characters', 'error'); return; }
             if (new_password !== confirmPassword) { showMessage('Passwords do not match', 'error'); return; }
             submitBtn.disabled = true; submitBtn.textContent = 'Changing...';
             try {
-              const resp = await fetch(window.location.href, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ current_password, new_password, confirmPassword }) });
+              const resp = await fetch(window.location.href, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ current_password, new_password, confirmPassword, token: "${cleanToken}" })
+              });
               const data = await resp.json();
-              if (data.success) { showMessage(data.message, 'success'); form.reset(); setTimeout(() => window.close(), 3000); }
-              else { showMessage(data.message || 'Failed to change password', 'error'); submitBtn.disabled = false; submitBtn.textContent = 'Change Password'; }
-            } catch (err) { showMessage('Network error. Please try again.', 'error'); submitBtn.disabled = false; submitBtn.textContent = 'Change Password'; }
+              if (data.success) {
+                showMessage(data.message, 'success');
+                form.reset();
+                setTimeout(() => window.close(), 3000);
+              } else {
+                showMessage(data.message || 'Failed to change password', 'error');
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Change Password';
+              }
+            } catch (err) {
+              showMessage('Network error. Please try again.', 'error');
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Change Password';
+            }
           });
         </script>
       </body>
@@ -3100,7 +3338,7 @@ const verifyChangePassword = async (req, res) => {
     `);
 
   } catch (error) {
-    console.error('Verify change password error:', error);
+    console.error('Verify change password error:', error.message, error.stack);
     res.status(500).send(`
       <!DOCTYPE html>
       <html>
@@ -3150,31 +3388,60 @@ const patchUserProfile = async (req, res) => {
     const userId = decoded.userId;
     // console.log("userId", userId);
     // Load user
-    const userRes = await pool.query('SELECT id, email, name, username, extra FROM users WHERE id = $1 AND app_id = $2', [userId, req.devApp.id]);
+    const userRes = await pool.query('SELECT id, email, name, username, extra, mfa_enabled FROM users WHERE id = $1 AND app_id = $2', [userId, req.devApp.id]);
     if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
     const user = userRes.rows[0];
 
     const body = req.body || {};
     const app = req.devApp;
-    // console.log    console.log("body", body, "\n", "app", app);
 
     // Build editable map
-    const extraFields = app.extra_fields || [];
+    const extraFields = Array.isArray(app.extra_fields) ? app.extra_fields : [];
     const editableExtra = {};
-    for (const f of extraFields) editableExtra[f.name] = !!f.editable_by_user;
+    for (const f of extraFields) {
+      if (f && f.name) {
+        editableExtra[f.name] = (f.editable_by_user !== false);
+      }
+    }
     const userEditPerm = app.user_edit_permissions || {};
-    // console.log    console.log("editableExtra", editableExtra, "\n", "userEditPerm", userEditPerm);
+
     // Determine allowed updates
     const allowed = {};
-    if (body.name !== undefined && userEditPerm.name === true) allowed.name = body.name;
-    if (body.username !== undefined && userEditPerm.username === true) allowed.username = body.username;
-    if (body.email !== undefined && userEditPerm.email === true) allowed.email = body.email;
-    if (body.extra !== undefined && typeof body.extra === 'object') {
-      const filtered = {};
-      for (const k of Object.keys(body.extra)) {
-        if (editableExtra[k]) filtered[k] = body.extra[k];
+    if (body.name !== undefined && userEditPerm.name !== false) allowed.name = body.name;
+    if (body.username !== undefined && userEditPerm.username !== false) allowed.username = body.username;
+    if (body.email !== undefined && userEditPerm.email !== false) allowed.email = body.email;
+
+    // Handle incoming extra or extra_fields
+    let incomingExtra = body.extra !== undefined ? body.extra : body.extra_fields;
+    if (typeof incomingExtra === 'string') {
+      try {
+        incomingExtra = JSON.parse(incomingExtra);
+      } catch (_) {
+        incomingExtra = {};
       }
-      if (Object.keys(filtered).length > 0) allowed.extra = filtered;
+    }
+
+    if (incomingExtra && typeof incomingExtra === 'object' && !Array.isArray(incomingExtra)) {
+      const filtered = {};
+      for (const k of Object.keys(incomingExtra)) {
+        if (extraFields.length === 0 || editableExtra[k] !== false) {
+          filtered[k] = incomingExtra[k];
+        }
+      }
+      if (Object.keys(filtered).length > 0) {
+        allowed.extra = filtered;
+      }
+    }
+
+    // Also pick up top-level keys matching configured extra fields
+    const topLevelExtra = {};
+    for (const f of extraFields) {
+      if (f && f.name && body[f.name] !== undefined && editableExtra[f.name] !== false) {
+        topLevelExtra[f.name] = body[f.name];
+      }
+    }
+    if (Object.keys(topLevelExtra).length > 0) {
+      allowed.extra = { ...(allowed.extra || {}), ...topLevelExtra };
     }
 
     if (Object.keys(allowed).length === 0) {
@@ -3192,7 +3459,14 @@ const patchUserProfile = async (req, res) => {
 
       const verificationUrl = `${process.env.BACKEND_URL}/api/v1/user/confirm-update?token=${verificationToken}`;
       const changesSummary = Object.keys(allowed).join(', ');
-      sendMail({ to: allowed.email, subject: 'Confirm profile changes', html: buildProfileUpdateVerificationEmail({ name: user.name, verificationUrl, changesSummary, supportEmail: app.support_email }) }).catch(err => console.error('Send profile update verification email error:', err));
+      sendAppUserEmail({
+        to: allowed.email,
+        subject: 'Confirm profile changes',
+        html: buildProfileUpdateVerificationEmail({ name: user.name, verificationUrl, changesSummary, supportEmail: app.support_email }),
+        fromName: app.app_name,
+        smtpProfileName: app.email_smtp_profile_name || 'default',
+        metadata: { appId: app.id, appName: app.app_name, userId: user.id, event: 'profile_update_verification' }
+      }).catch(err => console.error('Send profile update verification email error:', err));
 
       return res.status(202).json({ success: true, verification_required: true, message: 'Verification sent to new email address' });
     }
@@ -3208,12 +3482,32 @@ const patchUserProfile = async (req, res) => {
       updates.push(`extra = COALESCE(extra, '{}'::jsonb) || $${idx++}::jsonb`);
       params.push(JSON.stringify(allowed.extra));
     }
+
+    let updatedUser = user;
     if (updates.length > 0) {
       params.push(userId);
-      await pool.query(`UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${idx}`, params);
+      params.push(req.devApp.id);
+      const updateResult = await pool.query(
+        `UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${idx++} AND app_id = $${idx++} RETURNING id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra`,
+        params
+      );
+      if (updateResult.rows.length > 0) {
+        updatedUser = { ...updateResult.rows[0] };
+      }
     }
 
-    res.json({ success: true, message: 'Profile updated' });
+    if (typeof updatedUser.extra === 'string') {
+      try { updatedUser.extra = JSON.parse(updatedUser.extra); } catch (_) { updatedUser.extra = {}; }
+    } else if (!updatedUser.extra || typeof updatedUser.extra !== 'object') {
+      updatedUser.extra = {};
+    }
+
+    res.json({
+      success: true,
+      message: 'Profile updated',
+      data: updatedUser,
+      user: updatedUser
+    });
 
   } catch (error) {
     if (error.code === '23505' && error.detail && error.detail.includes('username')) {
@@ -3455,6 +3749,225 @@ const getAppUsers = async (req, res) => {
 };
 
 /**
+ * Get users of an application by API key authentication
+ * GET /:apiKey/users?page=1&limit=50&search=john
+ */
+const getAppUsersByApiKey = async (req, res) => {
+  try {
+    const app = req.devApp;
+    const { page = 1, limit = 50, search = '' } = req.query;
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 50));
+    const offset = (pageNum - 1) * limitNum;
+
+    let queryText = `
+      SELECT 
+        u.id,
+        u.app_id,
+        u.username,
+        u.email,
+        u.name,
+        u.extra,
+        u.email_verified,
+        u.email_verified AS is_email_verified,
+        u.google_id,
+        u.created_at,
+        u.updated_at
+      FROM users u
+      WHERE u.app_id = $1
+    `;
+    const queryParams = [app.id];
+
+    if (search && search.trim()) {
+      queryParams.push(`%${search.trim()}%`);
+      queryText += ` AND (u.email ILIKE $${queryParams.length} OR u.name ILIKE $${queryParams.length} OR u.username ILIKE $${queryParams.length})`;
+    }
+
+    queryText += ` ORDER BY u.created_at DESC LIMIT $${queryParams.length + 1} OFFSET $${queryParams.length + 2}`;
+    queryParams.push(limitNum, offset);
+
+    const result = await pool.query(queryText, queryParams);
+
+    // Count query
+    let countText = 'SELECT COUNT(*) FROM users WHERE app_id = $1';
+    const countParams = [app.id];
+    if (search && search.trim()) {
+      countParams.push(`%${search.trim()}%`);
+      countText += ` AND (email ILIKE $2 OR name ILIKE $2 OR username ILIKE $2)`;
+    }
+    const countResult = await pool.query(countText, countParams);
+    const totalUsers = parseInt(countResult.rows[0].count, 10);
+    const totalPages = Math.ceil(totalUsers / limitNum);
+
+    res.json({
+      success: true,
+      data: result.rows,
+      pagination: {
+        currentPage: pageNum,
+        totalPages,
+        totalUsers,
+        limit: limitNum
+      }
+    });
+  } catch (err) {
+    console.error('Get app users by API key error:', err);
+    res.status(500).json({
+      success: false,
+      error: 'Server error',
+      message: 'Failed to fetch app users'
+    });
+  }
+};
+
+/**
+ * Get single app user by ID using API Key credentials
+ * GET /:apiKey/users/:userId
+ */
+const getAppUserByIdByApiKey = async (req, res) => {
+  try {
+    const app = req.devApp;
+    const { userId } = req.params;
+
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'Missing userId', message: 'userId parameter is required' });
+    }
+
+    const result = await pool.query(`
+      SELECT 
+        u.id,
+        u.app_id,
+        u.username,
+        u.email,
+        u.name,
+        u.extra,
+        u.email_verified,
+        u.email_verified AS is_email_verified,
+        u.google_linked,
+        u.google_id,
+        u.is_blocked,
+        u.last_login,
+        u.created_at,
+        u.updated_at
+      FROM users u
+      WHERE u.id = $1 AND u.app_id = $2
+    `, [userId, app.id]);
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'User not found', message: 'User does not exist in this app' });
+    }
+
+    const user = { ...result.rows[0] };
+    if (typeof user.extra === 'string') {
+      try { user.extra = JSON.parse(user.extra); } catch (_) { user.extra = {}; }
+    } else if (!user.extra || typeof user.extra !== 'object') {
+      user.extra = {};
+    }
+
+    return res.json({
+      success: true,
+      data: user,
+      user
+    });
+  } catch (err) {
+    console.error('getAppUserByIdByApiKey error:', err);
+    return res.status(500).json({ success: false, error: 'Server error', message: 'Failed to fetch user' });
+  }
+};
+
+/**
+ * Update app user by ID using API Key credentials
+ * PATCH /:apiKey/users/:userId
+ */
+const updateAppUserByApiKey = async (req, res) => {
+  try {
+    const app = req.devApp;
+    const { userId } = req.params;
+    const body = req.body || {};
+
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'Missing userId', message: 'userId parameter is required' });
+    }
+
+    const checkRes = await pool.query(
+      'SELECT id, email, name, username, extra FROM users WHERE id = $1 AND app_id = $2',
+      [userId, app.id]
+    );
+
+    if (checkRes.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'User not found', message: 'User does not exist in this app' });
+    }
+
+    const updates = [];
+    const params = [];
+    let idx = 1;
+
+    if (body.name !== undefined) {
+      updates.push(`name = $${idx++}`);
+      params.push(body.name);
+    }
+    if (body.username !== undefined) {
+      updates.push(`username = $${idx++}`);
+      params.push(body.username);
+    }
+    if (body.email !== undefined) {
+      updates.push(`email = $${idx++}`);
+      params.push(body.email.toLowerCase().trim());
+    }
+    if (body.email_verified !== undefined) {
+      updates.push(`email_verified = $${idx++}`);
+      params.push(Boolean(body.email_verified));
+    }
+
+    // Handle extra / extra_fields
+    let incomingExtra = body.extra !== undefined ? body.extra : body.extra_fields;
+    if (typeof incomingExtra === 'string') {
+      try { incomingExtra = JSON.parse(incomingExtra); } catch (_) { incomingExtra = {}; }
+    }
+
+    if (incomingExtra && typeof incomingExtra === 'object' && !Array.isArray(incomingExtra)) {
+      updates.push(`extra = COALESCE(extra, '{}'::jsonb) || $${idx++}::jsonb`);
+      params.push(JSON.stringify(incomingExtra));
+    }
+
+    if (updates.length === 0) {
+      return res.status(400).json({ success: false, message: 'No valid fields provided to update' });
+    }
+
+    params.push(userId);
+    params.push(app.id);
+
+    const updateResult = await pool.query(
+      `UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${idx++} AND app_id = $${idx++} RETURNING id, app_id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, updated_at, extra`,
+      params
+    );
+
+    const updatedUser = { ...updateResult.rows[0] };
+    if (typeof updatedUser.extra === 'string') {
+      try { updatedUser.extra = JSON.parse(updatedUser.extra); } catch (_) { updatedUser.extra = {}; }
+    } else if (!updatedUser.extra || typeof updatedUser.extra !== 'object') {
+      updatedUser.extra = {};
+    }
+
+    return res.json({
+      success: true,
+      message: 'User updated successfully',
+      data: updatedUser,
+      user: updatedUser
+    });
+  } catch (err) {
+    if (err.code === '23505' && err.detail && err.detail.includes('username')) {
+      return res.status(409).json({ success: false, message: 'Username already exists' });
+    }
+    if (err.code === '23505' && err.detail && err.detail.includes('email')) {
+      return res.status(409).json({ success: false, message: 'Email already exists' });
+    }
+    console.error('updateAppUserByApiKey error:', err);
+    return res.status(500).json({ success: false, error: 'Server error', message: 'Failed to update user' });
+  }
+};
+
+/**
  * Get specific user data by user_id
  * GET /:apiKey/developer/user/:user_id
  developer/user/:user_id
@@ -3462,6 +3975,7 @@ const getAppUsers = async (req, res) => {
 const getUserData = async (req, res) => {
   try {
     const developerId = req.developer.id;
+    const { user_id } = req.params;
 
     if (!user_id) {
       return res.status(400).json({
@@ -3480,7 +3994,7 @@ const getUserData = async (req, res) => {
         u.email,
         u.name,
         u.extra,
-        u.is_email_verified,
+        u.email_verified,
         u.google_id,
         u.created_at,
         u.updated_at,
@@ -3616,11 +4130,13 @@ const sendAppMail = async (req, res) => {
     const senderName = (fromName && fromName.trim()) ? fromName.trim() : app.app_name;
     const finalHtml = buildDeveloperCustomEmail({ body: html, supportEmail: app.support_email });
 
-    const mailResult = await sendMail({
-      from: `"${senderName}" <${process.env.FROM_EMAIL}>`,
-      to: recipients.join(', '),
+    const mailResult = await sendAppUserEmail({
+      to: recipients,
+      fromName: senderName,
       subject: subject.trim(),
-      html: finalHtml
+      html: finalHtml,
+      smtpProfileName: app.email_smtp_profile_name,
+      metadata: { type: 'dev_custom_mail', appId: app.id }
     });
 
     if (!mailResult.success) {
@@ -3650,11 +4166,613 @@ const sendAppMail = async (req, res) => {
   }
 };
 
+/**
+ * Refresh access token using a refresh token
+ * POST /:apiKey/auth/refresh-token
+ */
+const refreshUserToken = async (req, res) => {
+  try {
+    const app = req.devApp;
+    const body = req.body || {};
+    const refreshToken = body.refresh_token || body.refreshToken;
+
+    if (!refreshToken) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing refresh token',
+        message: 'Refresh token is required'
+      });
+    }
+
+    // Verify refresh token JWT
+    let decoded;
+    try {
+      decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET);
+    } catch (err) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid token',
+        message: 'Refresh token is invalid or expired'
+      });
+    }
+
+    // Ensure token belongs to this app
+    if (!decoded.appId || decoded.appId !== app.id) {
+      return res.status(403).json({
+        success: false,
+        error: 'App mismatch',
+        message: 'Refresh token does not belong to this app'
+      });
+    }
+
+    // Check DB record for refresh token
+    const tokenDbCheck = await pool.query(
+      'SELECT id, user_id FROM user_refresh_tokens WHERE token = $1 AND app_id = $2 AND expires_at > NOW()',
+      [refreshToken, app.id]
+    );
+
+    if (tokenDbCheck.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        error: 'Revoked or expired',
+        message: 'Refresh token has been revoked or expired'
+      });
+    }
+
+    // Fetch user and check blocked
+    const userRes = await pool.query(
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, extra FROM users WHERE id = $1 AND app_id = $2',
+      [decoded.userId, app.id]
+    );
+
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'User not found',
+        message: 'User does not exist'
+      });
+    }
+
+    const user = userRes.rows[0];
+    if (user.is_blocked) {
+      return res.status(403).json({
+        success: false,
+        error: 'Account blocked',
+        message: 'User account is blocked'
+      });
+    }
+
+    // Determine access token TTL
+    const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
+
+    // Generate new access token
+    const newAccessToken = jwt.sign(
+      { userId: user.id, appId: app.id, email: user.email },
+      process.env.JWT_SECRET,
+      { expiresIn: ttl }
+    );
+
+    // Generate new rotated refresh token
+    const refreshTtlSec = 30 * 24 * 60 * 60; // 30 days
+    const newRefreshToken = jwt.sign(
+      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshTtlSec }
+    );
+
+    // Rotate token in DB: delete old, insert new
+    await pool.query('DELETE FROM user_refresh_tokens WHERE id = $1', [tokenDbCheck.rows[0].id]);
+    await pool.query(`
+      INSERT INTO user_refresh_tokens (user_id, app_id, token, expires_at, created_at)
+      VALUES ($1, $2, $3, NOW() + INTERVAL '30 days', NOW())
+    `, [user.id, app.id, newRefreshToken]);
+
+    res.json({
+      success: true,
+      message: 'Token refreshed successfully',
+      data: {
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          username: user.username,
+          email_verified: user.email_verified,
+          google_linked: user.google_linked,
+          last_login: user.last_login,
+          extra: user.extra || {}
+        },
+        access_token: newAccessToken,
+        refresh_token: newRefreshToken,
+        token_type: 'Bearer',
+        expires_in: ttl
+      }
+    });
+
+  } catch (error) {
+    console.error('Refresh user token error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Refresh failed',
+      message: 'Failed to refresh token'
+    });
+  }
+};
+
+
+/**
+ * Verify MFA challenge during login
+ * POST /:apiKey/auth/mfa/verify
+ * Body: { mfa_token, code }
+ */
+const verifyMFALogin = async (req, res) => {
+  try {
+    const { mfa_token, code } = req.body;
+    const app = req.devApp;
+
+    if (!mfa_token || !code) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation error',
+        message: 'MFA token and verification code are required'
+      });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(mfa_token, process.env.JWT_SECRET);
+    } catch (e) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid or expired token',
+        message: 'The MFA session has expired. Please log in again.'
+      });
+    }
+
+    if (decoded.purpose !== 'mfa_challenge' || decoded.appId !== app.id) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid token',
+        message: 'Invalid MFA challenge token'
+      });
+    }
+
+    const userRes = await pool.query('SELECT * FROM users WHERE id = $1 AND app_id = $2', [decoded.userId, app.id]);
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    const user = userRes.rows[0];
+    if (user.is_blocked) {
+      return res.status(403).json({ success: false, error: 'Account blocked', message: 'Account has been blocked' });
+    }
+
+    const verifyResult = await verifyUserMFA(user.id, code);
+    if (!verifyResult.valid) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid MFA code',
+        message: verifyResult.message || 'Invalid two-factor authentication code'
+      });
+    }
+
+    const sessionData = await issueUserLoginSession(user, app, req, 'mfa_verified');
+
+    res.json({
+      success: true,
+      message: 'MFA verification successful',
+      data: sessionData
+    });
+
+  } catch (error) {
+    console.error('verifyMFALogin error:', error);
+    res.status(500).json({ success: false, error: 'Operation failed', message: 'MFA verification failed' });
+  }
+};
+
+/**
+ * Setup MFA during onboarding
+ * POST /:apiKey/auth/mfa/setup-onboarding
+ * Body: { mfa_token }
+ */
+const setupMFAOnboarding = async (req, res) => {
+  try {
+    const { mfa_token } = req.body;
+    const app = req.devApp;
+
+    if (!mfa_token) {
+      return res.status(400).json({ success: false, message: 'MFA token is required' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(mfa_token, process.env.JWT_SECRET);
+    } catch (e) {
+      return res.status(401).json({ success: false, message: 'MFA onboarding token expired. Please log in again.' });
+    }
+
+    if (decoded.purpose !== 'mfa_onboarding' || decoded.appId !== app.id) {
+      return res.status(401).json({ success: false, message: 'Invalid onboarding token' });
+    }
+
+    const userRes = await pool.query('SELECT id, email FROM users WHERE id = $1 AND app_id = $2', [decoded.userId, app.id]);
+    if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
+    const user = userRes.rows[0];
+
+    const secretBase32 = generateSecret(20);
+    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const otpAuthUri = generateOtpAuthUri(app.app_name || 'MSPK Apps', user.email, secretBase32);
+    const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
+
+    // Store in pending_secret
+    await pool.query(`
+      INSERT INTO user_mfa_settings (user_id, app_id, pending_secret, mfa_enabled, created_at, updated_at)
+      VALUES ($1, $2, $3, false, NOW(), NOW())
+      ON CONFLICT (user_id) DO UPDATE SET 
+        pending_secret = $3,
+        updated_at = NOW()
+    `, [user.id, app.id, encryptedSecret]);
+
+    res.json({
+      success: true,
+      data: {
+        secret: secretBase32,
+        qr_code: qrCodeDataUrl,
+        otpauth_url: otpAuthUri
+      }
+    });
+
+  } catch (error) {
+    console.error('setupMFAOnboarding error:', error);
+    res.status(500).json({ success: false, message: 'Failed to initiate MFA setup' });
+  }
+};
+
+/**
+ * Confirm MFA during onboarding and log user in
+ * POST /:apiKey/auth/mfa/confirm-onboarding
+ * Body: { mfa_token, code }
+ */
+const confirmMFAOnboarding = async (req, res) => {
+  try {
+    const { mfa_token, code } = req.body;
+    const app = req.devApp;
+
+    if (!mfa_token || !code) {
+      return res.status(400).json({ success: false, message: 'MFA token and verification code are required' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(mfa_token, process.env.JWT_SECRET);
+    } catch (e) {
+      return res.status(401).json({ success: false, message: 'MFA onboarding token expired. Please log in again.' });
+    }
+
+    if (decoded.purpose !== 'mfa_onboarding' || decoded.appId !== app.id) {
+      return res.status(401).json({ success: false, message: 'Invalid onboarding token' });
+    }
+
+    const settingsRes = await pool.query('SELECT pending_secret FROM user_mfa_settings WHERE user_id = $1', [decoded.userId]);
+    if (settingsRes.rows.length === 0 || !settingsRes.rows[0].pending_secret) {
+      return res.status(400).json({ success: false, message: 'No pending MFA setup found. Please call setup first.' });
+    }
+
+    const pendingEncrypted = settingsRes.rows[0].pending_secret;
+    const secretBase32 = passwordDecryptAES(pendingEncrypted);
+
+    const isValid = verifyTOTP(secretBase32, code);
+    if (!isValid) {
+      return res.status(400).json({ success: false, message: 'Invalid 6-digit verification code. Please check your authenticator app.' });
+    }
+
+    // Generate 8 backup recovery codes
+    const { plainCodes, hashedRecords } = await generateBackupCodes(8);
+
+    // Save active MFA settings
+    await pool.query(`
+      UPDATE user_mfa_settings
+      SET mfa_enabled = true,
+          secret_encrypted = pending_secret,
+          pending_secret = NULL,
+          backup_codes = $1,
+          updated_at = NOW()
+      WHERE user_id = $2
+    `, [JSON.stringify(hashedRecords), decoded.userId]);
+
+    // Update users table
+    await pool.query('UPDATE users SET mfa_enabled = true, updated_at = NOW() WHERE id = $1', [decoded.userId]);
+
+    const userRes = await pool.query('SELECT * FROM users WHERE id = $1', [decoded.userId]);
+    const user = userRes.rows[0];
+
+    // Issue login session
+    const sessionData = await issueUserLoginSession(user, app, req, 'mfa_onboarded');
+
+    res.json({
+      success: true,
+      message: 'Two-factor authentication enabled successfully',
+      backup_codes: plainCodes,
+      data: sessionData
+    });
+
+  } catch (error) {
+    console.error('confirmMFAOnboarding error:', error);
+    res.status(500).json({ success: false, message: 'Failed to confirm MFA setup' });
+  }
+};
+
+/**
+ * Get MFA status for authenticated user
+ * GET /:apiKey/user/mfa/status
+ * Headers: Bearer <user_token>
+ */
+const getUserMFAStatus = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    const userRes = await pool.query('SELECT id, mfa_enabled FROM users WHERE id = $1', [decoded.userId]);
+    if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
+    const user = userRes.rows[0];
+
+    const settingsRes = await pool.query('SELECT mfa_enabled, backup_codes FROM user_mfa_settings WHERE user_id = $1', [user.id]);
+    const settings = settingsRes.rows[0] || {};
+
+    let unusedBackupCount = 0;
+    if (Array.isArray(settings.backup_codes)) {
+      unusedBackupCount = settings.backup_codes.filter(c => !c.used).length;
+    }
+
+    res.json({
+      success: true,
+      data: {
+        mfa_enabled: !!user.mfa_enabled,
+        app_mfa_policy: req.devApp.mfa_policy || 'optional',
+        backup_codes_remaining: unusedBackupCount,
+        methods: ['totp', 'backup_code']
+      }
+    });
+
+  } catch (error) {
+    console.error('getUserMFAStatus error:', error);
+    res.status(500).json({ success: false, message: 'Failed to fetch MFA status' });
+  }
+};
+
+/**
+ * Initiate user MFA setup (while logged in)
+ * POST /:apiKey/user/mfa/setup
+ * Headers: Bearer <user_token>
+ */
+const setupUserMFA = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    const userRes = await pool.query('SELECT id, email FROM users WHERE id = $1', [decoded.userId]);
+    if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
+    const user = userRes.rows[0];
+
+    const secretBase32 = generateSecret(20);
+    const encryptedSecret = passwordEncryptAES(secretBase32);
+    const otpAuthUri = generateOtpAuthUri(req.devApp.app_name || 'MSPK Apps', user.email, secretBase32);
+    const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
+
+    await pool.query(`
+      INSERT INTO user_mfa_settings (user_id, app_id, pending_secret, mfa_enabled, created_at, updated_at)
+      VALUES ($1, $2, $3, false, NOW(), NOW())
+      ON CONFLICT (user_id) DO UPDATE SET 
+        pending_secret = $3,
+        updated_at = NOW()
+    `, [user.id, req.devApp.id, encryptedSecret]);
+
+    res.json({
+      success: true,
+      data: {
+        secret: secretBase32,
+        qr_code: qrCodeDataUrl,
+        otpauth_url: otpAuthUri
+      }
+    });
+
+  } catch (error) {
+    console.error('setupUserMFA error:', error);
+    res.status(500).json({ success: false, message: 'Failed to initiate MFA setup' });
+  }
+};
+
+/**
+ * Confirm user MFA setup (while logged in)
+ * POST /:apiKey/user/mfa/confirm
+ * Headers: Bearer <user_token>
+ * Body: { code }
+ */
+const confirmUserMFA = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ success: false, message: 'Verification code is required' });
+    }
+
+    const settingsRes = await pool.query('SELECT pending_secret FROM user_mfa_settings WHERE user_id = $1', [decoded.userId]);
+    if (settingsRes.rows.length === 0 || !settingsRes.rows[0].pending_secret) {
+      return res.status(400).json({ success: false, message: 'No pending MFA setup found. Please call setup first.' });
+    }
+
+    const pendingEncrypted = settingsRes.rows[0].pending_secret;
+    const secretBase32 = passwordDecryptAES(pendingEncrypted);
+
+    const isValid = verifyTOTP(secretBase32, code);
+    if (!isValid) {
+      return res.status(400).json({ success: false, message: 'Invalid 6-digit verification code' });
+    }
+
+    const { plainCodes, hashedRecords } = await generateBackupCodes(8);
+
+    await pool.query(`
+      UPDATE user_mfa_settings
+      SET mfa_enabled = true,
+          secret_encrypted = pending_secret,
+          pending_secret = NULL,
+          backup_codes = $1,
+          updated_at = NOW()
+      WHERE user_id = $2
+    `, [JSON.stringify(hashedRecords), decoded.userId]);
+
+    await pool.query('UPDATE users SET mfa_enabled = true, updated_at = NOW() WHERE id = $1', [decoded.userId]);
+
+    res.json({
+      success: true,
+      message: 'Two-factor authentication enabled successfully',
+      backup_codes: plainCodes
+    });
+
+  } catch (error) {
+    console.error('confirmUserMFA error:', error);
+    res.status(500).json({ success: false, message: 'Failed to confirm MFA setup' });
+  }
+};
+
+/**
+ * Regenerate backup codes
+ * POST /:apiKey/user/mfa/backup-codes/regenerate
+ * Headers: Bearer <user_token>
+ * Body: { code }
+ */
+const regenerateUserBackupCodes = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ success: false, message: 'Two-factor authentication code is required' });
+    }
+
+    const verifyResult = await verifyUserMFA(decoded.userId, code);
+    if (!verifyResult.valid) {
+      return res.status(401).json({ success: false, message: verifyResult.message || 'Invalid two-factor authentication code' });
+    }
+
+    const { plainCodes, hashedRecords } = await generateBackupCodes(8);
+
+    await pool.query(`
+      UPDATE user_mfa_settings
+      SET backup_codes = $1,
+          updated_at = NOW()
+      WHERE user_id = $2
+    `, [JSON.stringify(hashedRecords), decoded.userId]);
+
+    res.json({
+      success: true,
+      message: 'Backup codes regenerated successfully',
+      backup_codes: plainCodes
+    });
+
+  } catch (error) {
+    console.error('regenerateUserBackupCodes error:', error);
+    res.status(500).json({ success: false, message: 'Failed to regenerate backup codes' });
+  }
+};
+
+/**
+ * Disable MFA
+ * POST /:apiKey/user/mfa/disable
+ * Headers: Bearer <user_token>
+ * Body: { code }
+ */
+const disableUserMFA = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    if (req.devApp.mfa_policy === 'enforced') {
+      return res.status(400).json({
+        success: false,
+        error: 'Policy violation',
+        message: 'Two-factor authentication is enforced by this application and cannot be disabled.'
+      });
+    }
+
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ success: false, message: 'Two-factor authentication code is required' });
+    }
+
+    const verifyResult = await verifyUserMFA(decoded.userId, code);
+    if (!verifyResult.valid) {
+      return res.status(401).json({ success: false, message: verifyResult.message || 'Invalid two-factor authentication code' });
+    }
+
+    await pool.query(`
+      UPDATE user_mfa_settings
+      SET mfa_enabled = false,
+          secret_encrypted = NULL,
+          backup_codes = '[]'::jsonb,
+          updated_at = NOW()
+      WHERE user_id = $1
+    `, [decoded.userId]);
+
+    await pool.query('UPDATE users SET mfa_enabled = false, updated_at = NOW() WHERE id = $1', [decoded.userId]);
+
+    res.json({
+      success: true,
+      message: 'Two-factor authentication disabled successfully'
+    });
+
+  } catch (error) {
+    console.error('disableUserMFA error:', error);
+    res.status(500).json({ success: false, message: 'Failed to disable MFA' });
+  }
+};
+
 module.exports = {
+  disableUserMFA,
+  regenerateUserBackupCodes,
+  confirmUserMFA,
+  setupUserMFA,
+  getUserMFAStatus,
+  confirmMFAOnboarding,
+  setupMFAOnboarding,
+  verifyMFALogin,
   verifyAppCredentials,
   registerUser,
   verifyDeveloperCredentials,
   loginUser,
+  refreshUserToken,
   verifyEmail,
   getUserProfile,
   patchUserProfile,
@@ -3676,6 +4794,9 @@ module.exports = {
   getDeveloperGroups,
   getDeveloperApps,
   getAppUsers,
+  getAppUsersByApiKey,
+  getAppUserByIdByApiKey,
+  updateAppUserByApiKey,
   getUserData,
   sendAppMail,
 };

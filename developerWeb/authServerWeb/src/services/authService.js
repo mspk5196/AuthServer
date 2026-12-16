@@ -25,6 +25,22 @@ export const authService = {
   // Login developer
   login: async (credentials) => {
     const response = await api.post('/developer/login', credentials);
+    
+    if (response?.mfa_required) {
+      return {
+        mfa_required: true,
+        mfa_token: response.mfa_token,
+        methods: response.methods || ['totp', 'backup_code']
+      };
+    }
+
+    if (response?.mfa_setup_required) {
+      return {
+        mfa_setup_required: true,
+        mfa_token: response.mfa_token,
+        message: response.message
+      };
+    }
     // Expect backend to set httpOnly cookies for access/refresh tokens.
     // Do not store tokens in frontend. Normalize developer/user payload below.
 
@@ -37,6 +53,66 @@ export const authService = {
       null;
 
     return { developer };
+  },
+
+  // Mandatory MFA Onboarding Setup (public with mfa_token)
+  setupMFAOnboarding: async (mfa_token) => {
+    const response = await api.post('/developer/mfa/setup-onboarding', { mfa_token });
+    return response;
+  },
+
+  // Mandatory MFA Onboarding Confirm (public with mfa_token & code)
+  confirmMFAOnboarding: async ({ mfa_token, code }) => {
+    const response = await api.post('/developer/mfa/confirm-onboarding', { mfa_token, code });
+    const developer =
+      response?.data?.user ||
+      response?.data?.developer ||
+      response?.developer ||
+      response?.user ||
+      null;
+    return { success: true, developer, message: response?.message };
+  },
+
+  // Verify MFA during login
+  verifyMFALogin: async ({ mfa_token, code, type = 'totp' }) => {
+    const response = await api.post('/developer/mfa/verify-login', { mfa_token, code, type });
+    const developer =
+      response?.data?.user ||
+      response?.data?.developer ||
+      response?.developer ||
+      response?.user ||
+      null;
+    return { success: true, developer };
+  },
+
+  // Get MFA Status
+  getMFAStatus: async () => {
+    const response = await api.get('/developer/mfa/status');
+    return response;
+  },
+
+  // Setup MFA (get QR code & secret & backup codes)
+  setupMFA: async () => {
+    const response = await api.post('/developer/mfa/setup', {});
+    return response;
+  },
+
+  // Confirm MFA with first TOTP code
+  confirmMFA: async (code) => {
+    const response = await api.post('/developer/mfa/confirm', { code });
+    return response;
+  },
+
+  // Disable MFA (requires password)
+  disableMFA: async (password) => {
+    const response = await api.post('/developer/mfa/disable', { password });
+    return response;
+  },
+
+  // Regenerate Backup Codes (requires password)
+  regenerateBackupCodes: async (password) => {
+    const response = await api.post('/developer/mfa/backup-codes/regenerate', { password });
+    return response;
   },
 
   // Logout developer
@@ -105,9 +181,10 @@ export const authService = {
     return response;
   },
 
-  // Request password change (authenticated user)
-  requestPasswordChange: async () => {
-    const response = await api.post('/developer/request-password-change');
+  // Request password change (authenticated user, accepts optional mfa_code)
+  requestPasswordChange: async (payload = {}) => {
+    const body = typeof payload === 'string' ? { mfa_code: payload } : payload;
+    const response = await api.post('/developer/request-password-change', body);
     return response;
   },
 };

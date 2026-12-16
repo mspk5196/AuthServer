@@ -40,8 +40,29 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (credentials) => {
     const data = await authService.login(credentials);
-    // Login response may not include full developer profile; refresh from backend
-    // (session cookie based) so UI has complete data without requiring a reload.
+    if (data?.mfa_required || data?.mfa_setup_required) {
+      return data;
+    }
+    try {
+      await checkAuth();
+    } catch (e) {
+      setDeveloper(data.developer);
+    }
+    return data;
+  };
+
+  const completeMFALogin = async (mfaPayload) => {
+    const data = await authService.verifyMFALogin(mfaPayload);
+    try {
+      await checkAuth();
+    } catch (e) {
+      setDeveloper(data.developer);
+    }
+    return data;
+  };
+
+  const completeMFAOnboarding = async ({ mfa_token, code }) => {
+    const data = await authService.confirmMFAOnboarding({ mfa_token, code });
     try {
       await checkAuth();
     } catch (e) {
@@ -75,6 +96,8 @@ export const AuthProvider = ({ children }) => {
     loading,
     initialized,
     login,
+    completeMFALogin,
+    completeMFAOnboarding,
     register,
     logout,
     checkAuth,

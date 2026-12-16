@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
-const { sendMail } = require('../utils/mailer');
+const { sendDevEmail, sendAppUserEmail } = require('../utils/emailServiceClient');
 const { Parser } = require('json2csv');
 const {
   buildAppSupportEmailVerificationEmail,
@@ -61,7 +61,7 @@ function parsePlanLimit(raw) {
 const createApp = async (req, res) => {
   try {
     const developerId = req.user.developerId;
-    const { app_name, support_email, allow_google_signin = false, allow_email_signin = true, group_id = null } = req.body;
+    const { app_name, support_email, allow_google_signin = false, allow_email_signin = true, group_id = null, mfa_policy = 'optional', mfa_allowed_methods = ['totp', 'backup_code'] } = req.body;
 
     // console.log('Create app request from developer:', developerId);
     // console.log('Form data:', { app_name, support_email, allow_google_signin, allow_email_signin });
@@ -202,12 +202,12 @@ const createApp = async (req, res) => {
       INSERT INTO dev_apps (
         developer_id, app_name, support_email, api_key, api_secret_hash, api_secret_encrypted,
         allow_google_signin, allow_email_signin, support_email_verified,
-        group_id, created_at, updated_at
+        group_id, mfa_policy, mfa_allowed_methods, created_at, updated_at
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, false, $9, NOW(), NOW()
+        $1, $2, $3, $4, $5, $6, $7, $8, false, $9, $10, $11::jsonb, NOW(), NOW()
       )
       RETURNING id, app_name, support_email, api_key, allow_google_signin, allow_email_signin, support_email_verified, group_id, created_at
-    `, [developerId, app_name, support_email, apiKey, hashedSecret, encryptedSecret, allow_google_signin, allow_email_signin, resolvedGroupId]);
+    `, [developerId, app_name, support_email, apiKey, hashedSecret, encryptedSecret, allow_google_signin, allow_email_signin, resolvedGroupId, ['disabled', 'optional', 'enforced'].includes(mfa_policy) ? mfa_policy : 'optional', JSON.stringify(Array.isArray(mfa_allowed_methods) ? mfa_allowed_methods : ['totp', 'backup_code'])]);
 
     const app = result.rows[0];
     // console.log    console.log('App created successfully:', app.id);
@@ -221,10 +221,11 @@ const createApp = async (req, res) => {
 
     // Send verification email
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/developer/apps/verify-app-email/${verificationToken}`;
-    sendMail({
+    sendDevEmail({
       to: support_email,
       subject: `Verify Your App Support Email - ${app_name}`,
-      html: buildAppSupportEmailVerificationEmail({ appName: app_name, verificationUrl, supportEmail: process.env.FROM_EMAIL }),
+      html: buildAppSupportEmailVerificationEmail({ appName: app_name, verificationUrl, supportEmail: process.env.SUPPORT_EMAIL || 'authservices.mspk@mspkapps.in' }),
+      metadata: { type: 'app_support_email_verification', developerId }
     }).catch(err => console.error('Send verification email error:', err));
 
     // Return response with plaintext secret and pending verification status
@@ -478,7 +479,8 @@ const getAppDetails = async (req, res) => {
         g.name as group_name,
         COUNT(DISTINCT u.id) as total_users,
         COUNT(DISTINCT CASE WHEN u.created_at >= NOW() - INTERVAL '30 days' THEN u.id END) as active_users,
-        COUNT(DISTINCT CASE WHEN u.email_verified = true THEN u.id END) as verified_users
+        COUNT(DISTINCT CASE WHEN u.email_verified = true THEN u.id END) as verified_users,
+        COUNT(DISTINCT CASE WHEN u.mfa_enabled = true THEN u.id END) as mfa_users
       FROM dev_apps a
       LEFT JOIN users u ON u.app_id = a.id
       LEFT JOIN app_groups g ON a.group_id = g.id
@@ -558,7 +560,12 @@ const updateApp = async (req, res) => {
       allow_email_signin,
       google_client_id,
       google_client_secret,
-      extra_fields
+      google_android_client_id,
+      google_ios_client_id,
+      google_client_ids,
+      extra_fields,
+      mfa_policy,
+      mfa_allowed_methods
     } = req.body;
     const { user_edit_permissions } = req.body;
 
@@ -599,6 +606,34 @@ const updateApp = async (req, res) => {
     if (google_client_secret !== undefined) {
       updates.push(`google_client_secret = $${paramCount++}`);
       values.push(google_client_secret);
+    }
+    if (google_android_client_id !== undefined) {
+      updates.push(`google_android_client_id = $${paramCount++}`);
+      values.push(google_android_client_id);
+    }
+    if (google_ios_client_id !== undefined) {
+      updates.push(`google_ios_client_id = $${paramCount++}`);
+      values.push(google_ios_client_id);
+    }
+    if (google_client_ids !== undefined) {
+      updates.push("google_client_ids = $" + (paramCount++) + "::jsonb");
+      values.push(JSON.stringify(Array.isArray(google_client_ids) ? google_client_ids : []));
+    }
+
+    if (mfa_policy !== undefined) {
+      if (!['disabled', 'optional', 'enforced'].includes(mfa_policy)) {
+        return res.status(400).json({ success: false, message: 'Invalid mfa_policy. Must be disabled, optional, or enforced' });
+      }
+      updates.push("mfa_policy = $" + (paramCount++));
+      values.push(mfa_policy);
+    }
+
+    if (mfa_allowed_methods !== undefined) {
+      if (!Array.isArray(mfa_allowed_methods)) {
+        return res.status(400).json({ success: false, message: 'mfa_allowed_methods must be an array' });
+      }
+      updates.push("mfa_allowed_methods = $" + (paramCount++) + "::jsonb");
+      values.push(JSON.stringify(mfa_allowed_methods));
     }
 
     // Handle extra custom fields configuration (array of { name, label, type })
@@ -770,7 +805,7 @@ const requestAppDeletion = async (req, res) => {
     const confirmationUrl = `${baseUrl}/api/developer/apps/confirm-delete/${token}`;
 
     // Send confirmation email
-    sendMail({
+    sendDevEmail({
       to: email,
       subject: `Confirm deletion of app - ${app_name}`,
       html: buildAppDeleteConfirmationEmail({
@@ -779,6 +814,7 @@ const requestAppDeletion = async (req, res) => {
         confirmationUrl,
         supportEmail: app_support_email
       }),
+      metadata: { type: 'app_delete_confirmation' }
     }).catch((err) => console.error('Send app delete confirmation email error:', err));
 
     return res.json({
@@ -936,7 +972,7 @@ const getAppSummary = async (req, res) => {
     try {
       q = await pool.query(`
         SELECT a.id, a.app_name, a.allow_google_signin, a.allow_email_signin, a.support_email, a.support_email_verified,
-          a.mail_sent_count, a.mail_quota_month,
+          a.mail_sent_count, a.mail_quota_month, a.extra_fields,
           COUNT(u.id) FILTER (WHERE u.id IS NOT NULL) AS total_users,
           COUNT(u.id) FILTER (WHERE u.created_at >= NOW() - INTERVAL '30 days') AS new_users_30d
         FROM dev_apps a
@@ -948,7 +984,7 @@ const getAppSummary = async (req, res) => {
       if (queryErr.code === '42703') {
         q = await pool.query(`
           SELECT a.id, a.app_name, a.allow_google_signin, a.allow_email_signin, a.support_email, a.support_email_verified,
-            0 AS mail_sent_count, NULL AS mail_quota_month,
+            0 AS mail_sent_count, NULL AS mail_quota_month, a.extra_fields,
             COUNT(u.id) FILTER (WHERE u.id IS NOT NULL) AS total_users,
             COUNT(u.id) FILTER (WHERE u.created_at >= NOW() - INTERVAL '30 days') AS new_users_30d
           FROM dev_apps a
@@ -959,6 +995,14 @@ const getAppSummary = async (req, res) => {
       } else {
         throw queryErr;
       }
+    }
+
+    if (q.rows[0]) {
+      let extraFields = q.rows[0].extra_fields;
+      if (typeof extraFields === 'string') {
+        try { extraFields = JSON.parse(extraFields); } catch (e) { extraFields = []; }
+      }
+      q.rows[0].extra_fields = Array.isArray(extraFields) ? extraFields : [];
     }
 
     // usage this month
@@ -1075,9 +1119,9 @@ const createAppUser = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { appId } = req.params;
-    const { email, password, name, username, email_verified = false } = req.body;
+    const { email, password, name, username, email_verified = false, extra, extra_fields } = req.body;
 
-    const owner = await pool.query('SELECT id, allow_email_signin FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
+    const owner = await pool.query('SELECT id, allow_email_signin, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
     if (!owner.rows.length) return res.status(404).json({ success: false, message: 'App not found' });
     if (!owner.rows[0].allow_email_signin) return res.status(403).json({ success: false, message: 'Email signup disabled for this app' });
 
@@ -1087,11 +1131,31 @@ const createAppUser = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hash = await bcrypt.hash(password, salt);
 
+    let userExtra = extra !== undefined ? extra : extra_fields;
+    if (typeof userExtra === 'string') {
+      try {
+        userExtra = JSON.parse(userExtra);
+      } catch (_) {
+        userExtra = {};
+      }
+    }
+    if (!userExtra || typeof userExtra !== 'object' || Array.isArray(userExtra)) {
+      userExtra = {};
+    }
+
+    // Also pick up any top-level keys matching app's extra_fields
+    const appExtraFields = Array.isArray(owner.rows[0].extra_fields) ? owner.rows[0].extra_fields : [];
+    for (const f of appExtraFields) {
+      if (req.body[f.name] !== undefined && userExtra[f.name] === undefined) {
+        userExtra[f.name] = req.body[f.name];
+      }
+    }
+
     const insert = await pool.query(`
-      INSERT INTO users (app_id, email, password_hash, name, username, email_verified, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
-      RETURNING id, email, name, username, email_verified, created_at
-    `, [appId, email.toLowerCase(), hash, name, username, email_verified]);
+      INSERT INTO users (app_id, email, password_hash, name, username, email_verified, extra, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW(), NOW())
+      RETURNING id, email, name, username, email_verified, extra, created_at
+    `, [appId, email.toLowerCase(), hash, name, username, email_verified, JSON.stringify(userExtra)]);
 
     res.status(201).json({ success: true, data: insert.rows[0] });
   } catch (err) {
@@ -1407,10 +1471,11 @@ const updateAppSupportEmail = async (req, res) => {
 
     // Send verification email
     const verificationUrl = `${process.env.BACKEND_URL}/api/v1/developer/apps/verify-app-email/${verificationToken}`;
-    sendMail({
+    sendDevEmail({
       to: support_email,
       subject: `Verify Updated Support Email - ${app.app_name}`,
-      html: buildAppSupportEmailUpdateEmail({ appName: app.app_name, verificationUrl, supportEmail: process.env.FROM_EMAIL }),
+      html: buildAppSupportEmailUpdateEmail({ appName: app.app_name, verificationUrl, supportEmail: process.env.SUPPORT_EMAIL || 'authservices.mspk@mspkapps.in' }),
+      metadata: { type: 'app_support_email_update', developerId }
     }).catch(err => console.error('Send verification email error:', err));
 
     res.json({
@@ -1438,7 +1503,7 @@ const exportUsersCSV = async (req, res) => {
 
     // Verify app belongs to developer
     const appCheck = await pool.query(
-      'SELECT app_name FROM dev_apps WHERE id = $1 AND developer_id = $2',
+      'SELECT app_name, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2',
       [appId, developerId]
     );
 
@@ -1450,6 +1515,11 @@ const exportUsersCSV = async (req, res) => {
     }
 
     const appName = appCheck.rows[0].app_name;
+    const appExtraFields = Array.isArray(appCheck.rows[0].extra_fields) ? appCheck.rows[0].extra_fields : [];
+    const extraFieldKeysSet = new Set();
+    appExtraFields.forEach(f => {
+      if (f && f.name) extraFieldKeysSet.add(f.name);
+    });
 
     // Get all users for this app (exclude password_hash)
     const usersResult = await pool.query(`
@@ -1461,11 +1531,41 @@ const exportUsersCSV = async (req, res) => {
         email_verified,
         is_blocked,
         last_login,
-        created_at
+        created_at,
+        extra
       FROM users
       WHERE app_id = $1
       ORDER BY created_at DESC
     `, [appId]);
+
+    const formattedUsers = usersResult.rows.map(row => {
+      let userExtra = row.extra;
+      if (typeof userExtra === 'string') {
+        try {
+          userExtra = JSON.parse(userExtra);
+        } catch (_) {
+          userExtra = {};
+        }
+      }
+      if (userExtra && typeof userExtra === 'object') {
+        Object.keys(userExtra).forEach(k => extraFieldKeysSet.add(k));
+      }
+      const flatRow = {
+        id: row.id,
+        email: row.email,
+        name: row.name,
+        username: row.username,
+        email_verified: row.email_verified,
+        is_blocked: row.is_blocked,
+        last_login: row.last_login,
+        created_at: row.created_at,
+      };
+      extraFieldKeysSet.forEach(k => {
+        const val = userExtra ? userExtra[k] : undefined;
+        flatRow[k] = val !== undefined && val !== null ? (typeof val === 'object' ? JSON.stringify(val) : val) : '';
+      });
+      return flatRow;
+    });
 
     const fields = [
       'id',
@@ -1476,15 +1576,16 @@ const exportUsersCSV = async (req, res) => {
       'is_blocked',
       'last_login',
       'created_at',
+      ...Array.from(extraFieldKeysSet)
     ];
 
     let csv;
-    if (usersResult.rows.length === 0) {
+    if (formattedUsers.length === 0) {
       // No users: send header-only CSV so Excel still opens a valid sheet
       csv = fields.join(',') + '\n';
     } else {
       const parser = new Parser({ fields });
-      csv = parser.parse(usersResult.rows);
+      csv = parser.parse(formattedUsers);
     }
 
     // Set response headers for CSV download
@@ -1654,23 +1755,47 @@ const mergeUsersAcrossApps = async (req, res) => {
           const newName = `${sanitized}_${suffix}`;
           await client.query(`UPDATE users SET username = $1 WHERE id = $2`, [newName, uid]);
           // notify user
-          const userRes = await client.query('SELECT email FROM users WHERE id = $1', [uid]);
+          const userRes = await client.query('SELECT u.id as user_id, u.email, a.id as app_id, a.app_name, a.* FROM users u JOIN dev_apps a ON a.id = u.app_id WHERE u.id = $1', [uid]);
           if (userRes.rows[0] && userRes.rows[0].email) {
-            sendMail({ to: userRes.rows[0].email, subject: 'Your username was updated', html: `<p>Your username has been changed to <strong>${newName}</strong> by the application owner.</p>` }).catch(e => console.error('sendMail error', e));
+            const uInfo = userRes.rows[0];
+            sendAppUserEmail({
+              to: uInfo.email,
+              subject: 'Your username was updated',
+              html: `<p>Your username has been changed to <strong>${newName}</strong> by the application owner.</p>`,
+              fromName: uInfo.app_name,
+              smtpProfileName: uInfo.email_smtp_profile_name || 'default',
+              metadata: { type: 'username_update', appId: uInfo.app_id, appName: uInfo.app_name, userId: uInfo.user_id }
+            }).catch(e => console.error('sendAppUserEmail error', e));
           }
         } else {
           await client.query(`UPDATE users SET username = $1 WHERE id = $2`, [sanitized, uid]);
-          const userRes = await client.query('SELECT email FROM users WHERE id = $1', [uid]);
+          const userRes = await client.query('SELECT u.id as user_id, u.email, a.id as app_id, a.app_name, a.* FROM users u JOIN dev_apps a ON a.id = u.app_id WHERE u.id = $1', [uid]);
           if (userRes.rows[0] && userRes.rows[0].email) {
-            sendMail({ to: userRes.rows[0].email, subject: 'Your username was updated', html: `<p>Your username has been changed to <strong>${sanitized}</strong> by the application owner.</p>` }).catch(e => console.error('sendMail error', e));
+            const uInfo = userRes.rows[0];
+            sendAppUserEmail({
+              to: uInfo.email,
+              subject: 'Your username was updated',
+              html: `<p>Your username has been changed to <strong>${sanitized}</strong> by the application owner.</p>`,
+              fromName: uInfo.app_name,
+              smtpProfileName: uInfo.email_smtp_profile_name || 'default',
+              metadata: { type: 'username_update', appId: uInfo.app_id, appName: uInfo.app_name, userId: uInfo.user_id }
+            }).catch(e => console.error('sendAppUserEmail error', e));
           }
         }
       }
 
       // Notify kept user about merge
-      const keptRes = await client.query('SELECT email FROM users WHERE id = $1', [keepUserId]);
+      const keptRes = await client.query('SELECT u.id as user_id, u.email, a.id as app_id, a.app_name, a.* FROM users u JOIN dev_apps a ON a.id = u.app_id WHERE u.id = $1', [keepUserId]);
       if (keptRes.rows[0] && keptRes.rows[0].email) {
-        sendMail({ to: keptRes.rows[0].email, subject: 'Accounts merged', html: `<p>Your accounts across multiple applications owned by the same developer have been consolidated. If you have questions, contact support.</p>` }).catch(e => console.error('sendMail error', e));
+        const kInfo = keptRes.rows[0];
+        sendAppUserEmail({
+          to: kInfo.email,
+          subject: 'Accounts merged',
+          html: `<p>Your accounts across multiple applications owned by the same developer have been consolidated. If you have questions, contact support.</p>`,
+          fromName: kInfo.app_name,
+          smtpProfileName: kInfo.email_smtp_profile_name || 'default',
+          metadata: { type: 'accounts_merged', appId: kInfo.app_id, appName: kInfo.app_name, userId: kInfo.user_id }
+        }).catch(e => console.error('sendAppUserEmail error', e));
       }
     }
 
@@ -1700,7 +1825,7 @@ const getGroupUsers = async (req, res) => {
     if (groupCheck.rows.length === 0) return res.status(404).json({ success: false, message: 'Group not found' });
 
     const usersRes = await pool.query(`
-      SELECT u.id, u.email, u.name, u.username, u.email_verified, u.is_blocked, u.last_login, u.app_id, a.app_name
+      SELECT u.id, u.email, u.name, u.username, u.email_verified, u.is_blocked, u.last_login, u.app_id, a.app_name, u.extra
       FROM users u
       JOIN dev_apps a ON u.app_id = a.id
       WHERE a.group_id = $1

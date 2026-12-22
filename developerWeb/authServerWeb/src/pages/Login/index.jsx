@@ -24,7 +24,7 @@ import {
   ShieldAlert
 } from 'lucide-react';
 
-const Login = () => {
+const Login = ({ isModal = false, onSwitchToRegister, onClose, onSuccess } = {}) => {
   const [formData, setFormData] = useState({
     email: '',
     password: '',
@@ -62,6 +62,11 @@ const Login = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { login, completeMFALogin, completeMFAOnboarding, checkAuth } = useAuth();
+
+  const goToDashboard = () => {
+    if (onSuccess) onSuccess();
+    navigate('/dashboard');
+  };
 
   // Handle Google OAuth callback
   useEffect(() => {
@@ -115,7 +120,7 @@ const Login = () => {
           if (resp.success) {
             try { await checkAuth(); } catch(e) {}
             window.history.replaceState({}, '', '/login');
-            navigate('/dashboard');
+            goToDashboard();
           } else {
             setMessage({ type: 'error', text: resp.message || 'Failed to establish session' });
             window.history.replaceState({}, '', '/login');
@@ -177,7 +182,7 @@ const Login = () => {
         setMessage({ type: '', text: '' });
         return;
       }
-      navigate('/dashboard');
+      goToDashboard();
     } catch (error) {
       if (error.error === 'EMAIL_NOT_VERIFIED') {
         setUnverifiedEmail(formData.email);
@@ -248,7 +253,7 @@ const Login = () => {
         mfa_token: mfaToken,
         code: onboardingCode.trim()
       });
-      navigate('/dashboard');
+      goToDashboard();
     } catch (err) {
       setMessage({
         type: 'error',
@@ -297,7 +302,7 @@ const Login = () => {
         code: mfaCode.trim(),
         type: mfaType
       });
-      navigate('/dashboard');
+      goToDashboard();
     } catch (err) {
       setMessage({
         type: 'error',
@@ -315,7 +320,7 @@ const Login = () => {
 
     try {
       await login({ ...formData, acceptPolicies: true });
-      navigate('/dashboard');
+      goToDashboard();
     } catch (error) {
       setMessage({
         type: 'error',
@@ -384,7 +389,7 @@ const Login = () => {
   };
 
   return (
-    <div className="flex min-h-[80vh] items-center justify-center px-4 py-12 sm:px-6 lg:px-8">
+    <div className={isModal ? 'w-full' : 'flex min-h-[80vh] items-center justify-center px-4 py-12 sm:px-6 lg:px-8'}>
       {/* OAuth Policy Modal */}
       <Modal
         isOpen={showOAuthPolicyModal}
@@ -435,7 +440,7 @@ const Login = () => {
       </Modal>
 
       {/* Main Login Card */}
-      <div className={`w-full ${mfaSetupRequired ? 'max-w-xl' : 'max-w-md'} rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-xl`}>
+      <div className={isModal ? 'w-full' : `w-full ${mfaSetupRequired ? 'max-w-xl' : 'max-w-md'} rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-xl`}>
         {mfaSetupRequired ? (
           <div>
             <div className="text-center">
@@ -780,7 +785,11 @@ const Login = () => {
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
                 Password
               </label>
-              <Link to="/forgot-password" className="text-xs font-bold text-indigo-600 hover:underline">
+              <Link
+                to="/forgot-password"
+                onClick={() => onClose?.()}
+                className="text-xs font-bold text-indigo-600 hover:underline"
+              >
                 Forgot password?
               </Link>
             </div>
@@ -883,9 +892,19 @@ const Login = () => {
 
         <div className="mt-6 text-center text-xs text-slate-500 font-medium">
           Don't have an account?{' '}
-          <Link to="/register" className="font-bold text-indigo-600 hover:underline">
-            Sign up free
-          </Link>
+          {onSwitchToRegister ? (
+            <button
+              type="button"
+              onClick={onSwitchToRegister}
+              className="font-bold text-indigo-600 hover:underline cursor-pointer"
+            >
+              Sign up free
+            </button>
+          ) : (
+            <Link to="/register" className="font-bold text-indigo-600 hover:underline">
+              Sign up free
+            </Link>
+          )}
         </div>
       </div>
     </div>

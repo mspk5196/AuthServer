@@ -16,6 +16,15 @@ export const AuthProvider = ({ children }) => {
   const [developer, setDeveloper] = useState(null);
   const [loading, setLoading] = useState(true);
   const [initialized, setInitialized] = useState(false);
+  const [authModal, setAuthModal] = useState({ isOpen: false, mode: 'login' });
+
+  const openAuthModal = (mode = 'login') => {
+    setAuthModal({ isOpen: true, mode: mode === 'register' ? 'register' : 'login' });
+  };
+
+  const closeAuthModal = () => {
+    setAuthModal((prev) => ({ ...prev, isOpen: false }));
+  };
 
   useEffect(() => {
     checkAuth();
@@ -103,6 +112,9 @@ export const AuthProvider = ({ children }) => {
     checkAuth,
     updateDeveloper,
     isAuthenticated: !!developer,
+    authModal,
+    openAuthModal,
+    closeAuthModal,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import { authService } from '../../services/authService';
 import { validateEmail } from '../../utils/validators';
 import { KeyRound, Mail, Loader2, AlertCircle, CheckCircle2, ArrowLeft } from 'lucide-react';
 
 const ForgotPassword = () => {
+  const { openAuthModal } = useAuth();
   const [email, setEmail] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -124,10 +125,14 @@ const ForgotPassword = () => {
         </form>
 
         <div className="mt-6 text-center text-xs text-slate-500 font-medium">
-          <Link to="/login" className="inline-flex items-center gap-1.5 font-bold text-indigo-600 hover:underline">
+          <button
+            type="button"
+            onClick={() => openAuthModal('login')}
+            className="inline-flex items-center gap-1.5 font-bold text-indigo-600 hover:underline cursor-pointer"
+          >
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to Sign In
-          </Link>
+          </button>
         </div>
       </div>
     </div>

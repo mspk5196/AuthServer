@@ -585,6 +585,11 @@ const registerUser = async (req, res) => {
       }
     }
 
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const normalizedUsername =
+      typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : null;
+    const normalizedName = typeof name === 'string' && name.trim() ? name.trim() : null;
+
     // Create user (store extra JSONB)
     const result = await pool.query(`
       INSERT INTO users (
@@ -595,7 +600,7 @@ const registerUser = async (req, res) => {
         $1, $2, $3, $4, $5, $6::jsonb, false, false, false, NOW(), NOW()
       )
       RETURNING id, email, name, username, email_verified, created_at, extra
-    `, [app.id, email.toLowerCase(), hashedPassword, name, username.toLowerCase(), JSON.stringify(allowedExtra)]);
+    `, [app.id, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)]);
 
     const user = result.rows[0];
 

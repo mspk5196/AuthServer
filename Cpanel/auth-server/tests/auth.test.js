@@ -130,6 +130,42 @@ describe('CPanel Auth Server — Login, Password Reset & MFA Controllers', () =>
     sentEmails = [];
   });
 
+  it('registerUser succeeds when optional username and name are omitted', async () => {
+    let insertedParams = null;
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('INSERT INTO users')) {
+        insertedParams = params;
+        return {
+          rows: [{
+            id: 'user-new-1',
+            email: params[1],
+            name: params[3],
+            username: params[4],
+            email_verified: false,
+            created_at: new Date(),
+            extra: {},
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.registerUser(
+      {
+        body: { email: 'NewUser@Example.com', password: 'Password123!' },
+        devApp: { id: 'app-1', app_name: 'TestApp', allow_email_signin: true, support_email: 'support@example.com' },
+      },
+      res
+    );
+
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.success, true);
+    assert.equal(insertedParams[1], 'newuser@example.com');
+    assert.equal(insertedParams[3], null);
+    assert.equal(insertedParams[4], null);
+  });
+
   it('loginUser rejects missing credentials and disabled email signin', async () => {
     const res1 = createMockRes();
     await publicApi.loginUser(

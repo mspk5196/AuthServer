@@ -154,4 +154,32 @@ const me = async (req, res) => {
   }
 };
 
-module.exports = { consumeTicket, me };
+/**
+ * POST /api/v1/developer/logout
+ * Clears cPanel httpOnly session cookies (both host-only and COOKIE_DOMAIN)
+ */
+const logout = async (_req, res) => {
+  const isProd = process.env.NODE_ENV === 'production';
+  const cookieDomain = process.env.COOKIE_DOMAIN || undefined;
+  const isLocal = !isProd || !cookieDomain;
+
+  const domainsToClear = new Set([undefined]);
+  if (cookieDomain) domainsToClear.add(cookieDomain);
+
+  for (const name of ['cpanel_access_token', 'cpanel_refresh_token']) {
+    for (const domain of domainsToClear) {
+      const clearOpts = {
+        httpOnly: true,
+        secure: !isLocal,
+        sameSite: isLocal ? 'lax' : 'none',
+        path: '/',
+      };
+      if (domain) clearOpts.domain = domain;
+      res.clearCookie(name, clearOpts);
+    }
+  }
+
+  return res.json({ success: true, message: 'Logged out from CPanel' });
+};
+
+module.exports = { consumeTicket, me, logout };

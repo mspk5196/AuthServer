@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react';
+import { api } from '../services/api';
 
 const AuthContext = createContext(null);
 
@@ -21,15 +22,20 @@ export const AuthProvider = ({ children }) => {
   const [developer, setDeveloper] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  const logout = () => {
-    // Clear the cPanel token and session expiry
-    tokenService.clear();
-    localStorage.removeItem('cpanel_session_expiry');
-    setDeveloper(null);
-    
-    // Redirect to main developer portal
-    const mainPortalUrl = import.meta.env.VITE_MAIN_PORTAL_URL;
-    window.location.href = mainPortalUrl;
+  const logout = async () => {
+    try {
+      await api.post('/logout', {});
+    } catch {
+      // ignore backend logout error and still clear local state
+    } finally {
+      tokenService.clear();
+      localStorage.removeItem('cpanel_session_expiry');
+      setDeveloper(null);
+
+      // Redirect to main developer portal
+      const mainPortalUrl = import.meta.env.VITE_MAIN_PORTAL_URL;
+      window.location.href = mainPortalUrl;
+    }
   };
 
   // Set session expiry when developer is set

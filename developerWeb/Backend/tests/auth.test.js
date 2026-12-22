@@ -49,12 +49,14 @@ const { verifyDeveloper } = require('../src/controllers/verifyDeveloper');
 const authController = require('../src/controllers/authController');
 const mfaController = require('../src/controllers/mfaController');
 const { verifyDeveloperMFA } = require('../src/utils/mfaHelper');
+const { authenticateToken, generateTokens } = require('../src/middleware/auth');
 
 function createMockRes() {
   const res = {
     statusCode: 200,
     body: null,
     cookies: {},
+    clearedCookies: [],
     status(code) {
       this.statusCode = code;
       return this;
@@ -65,6 +67,10 @@ function createMockRes() {
     },
     cookie(name, val, opts) {
       this.cookies[name] = { val, opts };
+      return this;
+    },
+    clearCookie(name, opts) {
+      this.clearedCookies.push({ name, opts });
       return this;
     },
   };
@@ -294,5 +300,69 @@ describe('Developer Backend — Login, Password Reset & MFA', () => {
 
     const result = await verifyDeveloperMFA('dev-1', generateTOTP(secret));
     assert.equal(result.valid, true);
+  });
+
+  it('logout deletes DB refresh token and clears host-only and COOKIE_DOMAIN cookies', async () => {
+    const origCookieDomain = process.env.COOKIE_DOMAIN;
+    process.env.COOKIE_DOMAIN = '.mspkapps.in';
+    let deletedToken = null;
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('DELETE FROM refresh_tokens')) {
+        deletedToken = params[0];
+      }
+      return { rows: [] };
+    };
+
+    try {
+      const res = createMockRes();
+      await authController.logout(
+        { headers: { cookie: 'refresh_token=rt-123; access_token=at-123' }, body: {} },
+        res
+      );
+
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.success, true);
+      assert.equal(deletedToken, 'rt-123');
+
+      const clearedAccessHostOnly = res.clearedCookies.some(
+        (c) => c.name === 'access_token' && c.opts.domain === undefined && c.opts.path === '/'
+      );
+      const clearedAccessDomain = res.clearedCookies.some(
+        (c) => c.name === 'access_token' && c.opts.domain === '.mspkapps.in' && c.opts.path === '/'
+      );
+      const clearedCpanelDomain = res.clearedCookies.some(
+        (c) => c.name === 'cpanel_access_token' && c.opts.domain === '.mspkapps.in'
+      );
+
+      assert.equal(clearedAccessHostOnly, true);
+      assert.equal(clearedAccessDomain, true);
+      assert.equal(clearedCpanelDomain, true);
+    } finally {
+      if (origCookieDomain === undefined) delete process.env.COOKIE_DOMAIN;
+      else process.env.COOKIE_DOMAIN = origCookieDomain;
+    }
+  });
+
+  it('authenticateToken rejects cpanel_access_token to prevent cross-portal session leakage', () => {
+    const { accessToken } = generateTokens({ userId: 'dev-1', email: 'dev@example.com' });
+
+    const rejectedRes = createMockRes();
+    let nextCalled = false;
+    authenticateToken(
+      { headers: { cookie: `cpanel_access_token=${accessToken}` } },
+      rejectedRes,
+      () => { nextCalled = true; }
+    );
+    assert.equal(nextCalled, false);
+    assert.equal(rejectedRes.statusCode, 401);
+
+    const acceptedRes = createMockRes();
+    authenticateToken(
+      { headers: { cookie: `access_token=${accessToken}` } },
+      acceptedRes,
+      () => { nextCalled = true; }
+    );
+    assert.equal(nextCalled, true);
   });
 });

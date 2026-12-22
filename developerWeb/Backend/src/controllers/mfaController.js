@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const QRCode = require('qrcode');
 const pool = require('../config/db');
 const { generateTokens } = require('../middleware/auth');
+const { setAuthCookies } = require('../utils/cookies');
 const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
 const {
   generateSecret,
@@ -305,21 +306,7 @@ exports.verifyMFALogin = async (req, res) => {
     );
 
     // Set httpOnly cookies
-    const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-    const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
-
-    const cookieOpts = {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-    };
-
-    if (accessMaxAge) cookieOpts.maxAge = accessMaxAge;
-    res.cookie('access_token', accessToken, cookieOpts);
-
-    const refreshOpts = { ...cookieOpts };
-    if (refreshMaxAge) refreshOpts.maxAge = refreshMaxAge;
-    res.cookie('refresh_token', refreshToken, refreshOpts);
+    setAuthCookies(res, accessToken, refreshToken);
 
     return res.status(200).json({
       success: true,
@@ -668,24 +655,7 @@ exports.confirmMFAOnboarding = async (req, res) => {
       [developer.id, refreshToken]
     );
 
-    const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-    const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
-    const cookieSecure = process.env.COOKIE_SECURE
-      ? process.env.COOKIE_SECURE === 'true'
-      : (process.env.NODE_ENV === 'production');
-
-    const cookieOpts = {
-      httpOnly: true,
-      secure: cookieSecure,
-      sameSite: cookieSecure ? 'none' : 'lax',
-      path: '/',
-    };
-    if (process.env.COOKIE_DOMAIN) {
-      cookieOpts.domain = process.env.COOKIE_DOMAIN;
-    }
-
-    res.cookie('access_token', accessToken, { ...cookieOpts, maxAge: accessMaxAge });
-    res.cookie('refresh_token', refreshToken, { ...cookieOpts, maxAge: refreshMaxAge });
+    setAuthCookies(res, accessToken, refreshToken);
 
     return res.status(200).json({
       success: true,

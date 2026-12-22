@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 
 const Home = () => {
-  const { developer, loading } = useAuth();
+  const { developer, loading, openAuthModal } = useAuth();
   const navigate = useNavigate();
   const [copied, setCopied] = useState(false);
 
@@ -88,13 +88,14 @@ console.log('Authenticated User:', user.email);`;
           </p>
 
           <div className="mt-10 flex flex-wrap items-center justify-center gap-4">
-            <Link
-              to="/register"
-              className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-500 px-6 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 hover:from-indigo-500 hover:to-indigo-400 transition-all hover:scale-[1.02] active:scale-[0.98]"
+            <button
+              type="button"
+              onClick={() => openAuthModal('register')}
+              className="flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-500 px-6 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-600/25 hover:from-indigo-500 hover:to-indigo-400 transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
             >
               Get Started Free
               <ArrowRight className="h-4 w-4" />
-            </Link>
+            </button>
             <Link
               to="/pricing"
               className="rounded-xl border border-slate-300 bg-white px-6 py-3.5 text-sm font-bold text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-xs"
@@ -237,18 +238,20 @@ console.log('Authenticated User:', user.email);`;
             Create your free developer account today and get full API credentials immediately.
           </p>
           <div className="mt-8 flex justify-center gap-4">
-            <Link
-              to="/register"
-              className="rounded-xl bg-indigo-600 px-6 py-3 text-sm font-bold text-white shadow-md shadow-indigo-600/20 hover:bg-indigo-500 transition-all hover:scale-105 active:scale-95"
+            <button
+              type="button"
+              onClick={() => openAuthModal('register')}
+              className="rounded-xl bg-indigo-600 px-6 py-3 text-sm font-bold text-white shadow-md shadow-indigo-600/20 hover:bg-indigo-500 transition-all hover:scale-105 active:scale-95 cursor-pointer"
             >
               Sign Up for Free
-            </Link>
-            <Link
-              to="/login"
-              className="rounded-xl border border-slate-300 bg-white px-6 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 transition-all"
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('login')}
+              className="rounded-xl border border-slate-300 bg-white px-6 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 transition-all cursor-pointer"
             >
               Sign In to Portal
-            </Link>
+            </button>
           </div>
         </div>
       </section>

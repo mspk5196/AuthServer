@@ -53,6 +53,7 @@ const {
 } = require('../src/utils/totp');
 const { verifyUserMFA } = require('../src/utils/mfaHelper');
 const publicApi = require('../src/controllers/publicApiController');
+const appsController = require('../src/controllers/appsController');
 
 function createMockRes() {
   const res = {
@@ -128,6 +129,42 @@ describe('CPanel Auth Server — TOTP & Backup Codes', () => {
 describe('CPanel Auth Server — Login, Password Reset & MFA Controllers', () => {
   beforeEach(() => {
     sentEmails = [];
+  });
+
+  it('registerUser succeeds when optional username and name are omitted', async () => {
+    let insertedParams = null;
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('INSERT INTO users')) {
+        insertedParams = params;
+        return {
+          rows: [{
+            id: 'user-new-1',
+            email: params[1],
+            name: params[3],
+            username: params[4],
+            email_verified: false,
+            created_at: new Date(),
+            extra: {},
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.registerUser(
+      {
+        body: { email: 'NewUser@Example.com', password: 'Password123!' },
+        devApp: { id: 'app-1', app_name: 'TestApp', allow_email_signin: true, support_email: 'support@example.com' },
+      },
+      res
+    );
+
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.success, true);
+    assert.equal(insertedParams[1], 'newuser@example.com');
+    assert.equal(insertedParams[3], null);
+    assert.equal(insertedParams[4], null);
   });
 
   it('loginUser rejects missing credentials and disabled email signin', async () => {
@@ -341,5 +378,175 @@ describe('CPanel Auth Server — Login, Password Reset & MFA Controllers', () =>
 
     const result = await verifyUserMFA('user-1', generateTOTP(secret));
     assert.equal(result.valid, true);
+  });
+});
+
+describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () => {
+  it('createAppUser marks user created_manually and stores email_verified + app extra_fields', async () => {
+    let insertedParams = null;
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('information_schema.columns')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND developer_id = $2')) {
+        return { rows: [{ id: 'app-1', allow_email_signin: true, extra_fields: [{ name: 'role', type: 'text' }] }] };
+      }
+      if (sql.includes('SELECT id FROM users WHERE app_id = $1')) return { rows: [] };
+      if (sql.includes('INSERT INTO users')) {
+        insertedParams = params;
+        return {
+          rows: [{
+            id: 'u-manual-1',
+            email: params[1],
+            name: params[3],
+            username: params[4],
+            email_verified: params[5],
+            is_blocked: false,
+            extra: JSON.parse(params[6]),
+            created_manually: true,
+            created_at: new Date(),
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await appsController.createAppUser(
+      {
+        user: { developerId: 'dev-1' },
+        params: { appId: 'app-1' },
+        body: {
+          email: 'Manual@Example.com',
+          password: 'Password123!',
+          name: 'Manual User',
+          username: 'ManualUser',
+          email_verified: true,
+          extra: { role: 'admin' },
+        },
+      },
+      res
+    );
+
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.body.success, true);
+    assert.equal(res.body.data.created_manually, true);
+    assert.equal(res.body.data.email_verified, true);
+    assert.equal(insertedParams[1], 'manual@example.com');
+    assert.equal(insertedParams[4], 'manualuser');
+    assert.equal(res.body.data.extra.role, 'admin');
+  });
+
+  it('updateAppUser updates fields for manually created user and rejects non-manual user', async () => {
+    mockPool.query = async (sql) => {
+      if (sql.includes('information_schema.columns')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND developer_id = $2')) {
+        return { rows: [{ id: 'app-1', extra_fields: [{ name: 'department', type: 'text' }] }] };
+      }
+      if (sql.includes('FROM users WHERE id = $1 AND app_id = $2')) {
+        return { rows: [{ id: 'u-1', email: 'a@b.com', created_manually: false, extra: {} }] };
+      }
+      return { rows: [] };
+    };
+
+    const forbiddenRes = createMockRes();
+    await appsController.updateAppUser(
+      {
+        user: { developerId: 'dev-1' },
+        params: { appId: 'app-1', userId: 'u-1' },
+        body: { email_verified: true },
+      },
+      forbiddenRes
+    );
+    assert.equal(forbiddenRes.statusCode, 403);
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('information_schema.columns')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND developer_id = $2')) {
+        return { rows: [{ id: 'app-1', extra_fields: [{ name: 'department', type: 'text' }] }] };
+      }
+      if (sql.includes('SELECT id, email, name, username')) {
+        return {
+          rows: [{
+            id: 'u-manual-1',
+            email: 'old@example.com',
+            name: 'Old Name',
+            username: 'olduser',
+            email_verified: false,
+            is_blocked: false,
+            created_manually: true,
+            extra: { department: 'Ops' },
+          }],
+        };
+      }
+      if (sql.includes('AND id != $3')) return { rows: [] };
+      if (sql.includes('UPDATE users')) {
+        return {
+          rows: [{
+            id: 'u-manual-1',
+            email: params[0],
+            name: params[1],
+            email_verified: params[2],
+            extra: JSON.parse(params[3]),
+            created_manually: true,
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const okRes = createMockRes();
+    await appsController.updateAppUser(
+      {
+        user: { developerId: 'dev-1' },
+        params: { appId: 'app-1', userId: 'u-manual-1' },
+        body: {
+          email: 'updated@example.com',
+          name: 'Updated Name',
+          email_verified: true,
+          extra: { department: 'Engineering' },
+        },
+      },
+      okRes
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.success, true);
+    assert.equal(okRes.body.data.email_verified, true);
+    assert.equal(okRes.body.data.extra.department, 'Engineering');
+  });
+
+  it('deleteAppUser deletes manually created user and rejects non-manual user', async () => {
+    let deleted = false;
+    mockPool.query = async (sql) => {
+      if (sql.includes('information_schema.columns')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND developer_id = $2')) return { rows: [{ id: 'app-1' }] };
+      if (sql.includes('SELECT id, extra')) return { rows: [{ id: 'u-1', created_manually: false, extra: {} }] };
+      return { rows: [] };
+    };
+
+    const forbiddenRes = createMockRes();
+    await appsController.deleteAppUser(
+      { user: { developerId: 'dev-1' }, params: { appId: 'app-1', userId: 'u-1' } },
+      forbiddenRes
+    );
+    assert.equal(forbiddenRes.statusCode, 403);
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('information_schema.columns')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND developer_id = $2')) return { rows: [{ id: 'app-1' }] };
+      if (sql.includes('SELECT id, extra')) return { rows: [{ id: 'u-manual-1', created_manually: true, extra: {} }] };
+      if (sql.includes('DELETE FROM users')) {
+        deleted = true;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    const okRes = createMockRes();
+    await appsController.deleteAppUser(
+      { user: { developerId: 'dev-1' }, params: { appId: 'app-1', userId: 'u-manual-1' } },
+      okRes
+    );
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.body.success, true);
+    assert.equal(deleted, true);
   });
 });

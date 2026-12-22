@@ -20,7 +20,7 @@ import {
   ShieldCheck
 } from 'lucide-react';
 
-const Register = () => {
+const Register = ({ isModal = false, onSwitchToLogin } = {}) => {
   const [formData, setFormData] = useState({
     name: '',
     username: '',
@@ -110,8 +110,8 @@ const Register = () => {
   };
 
   return (
-    <div className="flex min-h-[80vh] items-center justify-center px-4 py-12 sm:px-6 lg:px-8">
-      <div className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-xl">
+    <div className={isModal ? 'w-full' : 'flex min-h-[80vh] items-center justify-center px-4 py-12 sm:px-6 lg:px-8'}>
+      <div className={isModal ? 'w-full' : 'w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 sm:p-8 shadow-xl'}>
         {!registrationSuccess ? (
           <>
             <div className="text-center">
@@ -295,9 +295,19 @@ const Register = () => {
 
             <div className="mt-6 text-center text-xs text-slate-500 font-medium">
               Already have an account?{' '}
-              <Link to="/login" className="font-bold text-indigo-600 hover:underline">
-                Sign in
-              </Link>
+              {onSwitchToLogin ? (
+                <button
+                  type="button"
+                  onClick={onSwitchToLogin}
+                  className="font-bold text-indigo-600 hover:underline cursor-pointer"
+                >
+                  Sign in
+                </button>
+              ) : (
+                <Link to="/login" className="font-bold text-indigo-600 hover:underline">
+                  Sign in
+                </Link>
+              )}
             </div>
           </>
         ) : (
@@ -318,7 +328,8 @@ const Register = () => {
             </div>
 
             <button
-              onClick={() => navigate('/login')}
+              type="button"
+              onClick={() => (onSwitchToLogin ? onSwitchToLogin() : navigate('/login'))}
               className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-sm font-bold text-white shadow-md hover:bg-indigo-500 transition-colors cursor-pointer"
             >
               Continue to Sign In

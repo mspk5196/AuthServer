@@ -1,10 +1,11 @@
+import { useEffect } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import PrivateRoute from '../PrivateRoute';
 import PublicLayout from '../Layout/PublicLayout';
-import PortalLayout from '../Layout/PortalLayout'; 
+import PortalLayout from '../Layout/PortalLayout';
+import AuthModal from '../AuthModal';
+import { useAuth } from '../../context/AuthContext';
 import Home from '../../pages/Home';
-import Login from '../../pages/Login';
-import Register from '../../pages/Register';
 import Dashboard from '../../pages/Dashboard';
 import Settings from '../../pages/Settings';
 import Plans from '../../pages/Plans';
@@ -20,13 +21,27 @@ import Transactions from '../../pages/Transactions';
 import Feedback from '../../pages/Feedback';
 import Usage from '../../pages/Usage';
 
+const AuthModalRoute = ({ mode }) => {
+  const { openAuthModal } = useAuth();
+  useEffect(() => {
+    openAuthModal(mode);
+  }, [mode]);
+  return (
+    <PublicLayout>
+      <Home />
+    </PublicLayout>
+  );
+};
+
 const AppLayout = () => {
   return (
-    <Routes>
-      {/* Public Pages wrapped in PublicLayout */}
-      <Route path="/" element={<PublicLayout><Home /></PublicLayout>} />
-      <Route path="/login" element={<PublicLayout><Login /></PublicLayout>} />
-      <Route path="/register" element={<PublicLayout><Register /></PublicLayout>} />
+    <>
+      <AuthModal />
+      <Routes>
+        {/* Public Pages wrapped in PublicLayout */}
+        <Route path="/" element={<PublicLayout><Home /></PublicLayout>} />
+        <Route path="/login" element={<AuthModalRoute mode="login" />} />
+        <Route path="/register" element={<AuthModalRoute mode="register" />} />
       <Route path="/forgot-password" element={<PublicLayout><ForgotPassword /></PublicLayout>} />
       <Route path="/pricing" element={<PublicLayout><Pricing /></PublicLayout>} />
       <Route path="/docs" element={<PublicLayout><Documentation /></PublicLayout>} />
@@ -92,8 +107,9 @@ const AppLayout = () => {
         }
       />
 
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </>
   );
 };
 

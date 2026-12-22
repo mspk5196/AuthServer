@@ -1069,8 +1069,9 @@ const listAppUsers = async (req, res) => {
 
     const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
 
+    const hasCol = await hasCreatedManuallyColumn();
     const users = await pool.query(`
-      SELECT id, name, username, email, email_verified, google_linked, is_blocked, last_login, created_at, extra
+      SELECT id, name, username, email, email_verified, google_linked, is_blocked, last_login, created_at, extra${hasCol ? ', created_manually' : ''}
       FROM users
       ${where}
       ORDER BY created_at DESC
@@ -1079,7 +1080,7 @@ const listAppUsers = async (req, res) => {
 
     const totalQ = await pool.query(`SELECT COUNT(*) AS total FROM users ${where}`, params);
 
-    res.json({ success: true, data: users.rows, meta: { total: parseInt(totalQ.rows[0].total, 10), page, limit } });
+    res.json({ success: true, data: users.rows.map(formatUserRow), meta: { total: parseInt(totalQ.rows[0].total, 10), page, limit } });
   } catch (err) {
     console.error('listAppUsers error', err);
     res.status(500).json({ success: false, message: err.message });
@@ -1112,6 +1113,58 @@ const getUserLoginHistory = async (req, res) => {
   }
 };
 
+let _hasCreatedManuallyColCache = null;
+
+async function hasCreatedManuallyColumn() {
+  if (_hasCreatedManuallyColCache !== null) return _hasCreatedManuallyColCache;
+  try {
+    const res = await pool.query(`
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'created_manually'
+      LIMIT 1
+    `);
+    _hasCreatedManuallyColCache = res.rows.length > 0;
+  } catch {
+    _hasCreatedManuallyColCache = false;
+  }
+  return _hasCreatedManuallyColCache;
+}
+
+function parseUserExtra(raw) {
+  let obj = raw;
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj); } catch (_) { obj = {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  return { ...obj };
+}
+
+function formatUserRow(row) {
+  const extraObj = parseUserExtra(row.extra);
+  const createdManually = Boolean(row.created_manually || extraObj._created_manually);
+  delete extraObj._created_manually;
+  return {
+    ...row,
+    extra: extraObj,
+    created_manually: createdManually,
+  };
+}
+
+function buildUserExtraPayload(body, appExtraFields = [], existingExtra = {}) {
+  const rawExtra = body.extra !== undefined ? body.extra : body.extra_fields;
+  let userExtra = rawExtra !== undefined ? parseUserExtra(rawExtra) : { ...existingExtra };
+  delete userExtra._created_manually;
+
+  if (Array.isArray(appExtraFields)) {
+    for (const f of appExtraFields) {
+      if (f && f.name && body[f.name] !== undefined) {
+        userExtra[f.name] = body[f.name];
+      }
+    }
+  }
+  return userExtra;
+}
+
 /**
  * Create a user for an app (developer action)
  */
@@ -1119,47 +1172,187 @@ const createAppUser = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { appId } = req.params;
-    const { email, password, name, username, email_verified = false, extra, extra_fields } = req.body;
+    const { email, password, name, username, email_verified = false } = req.body;
 
     const owner = await pool.query('SELECT id, allow_email_signin, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
     if (!owner.rows.length) return res.status(404).json({ success: false, message: 'App not found' });
     if (!owner.rows[0].allow_email_signin) return res.status(403).json({ success: false, message: 'Email signup disabled for this app' });
 
-    if (!email || !password) return res.status(400).json({ success: false, message: 'Email and password required' });
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!normalizedEmail || !password) return res.status(400).json({ success: false, message: 'Email and password required' });
+
+    const normalizedUsername = typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : null;
+    const normalizedName = typeof name === 'string' && name.trim() ? name.trim() : null;
+    const isVerified = email_verified === true || email_verified === 'true';
+
+    const dupCheck = await pool.query(
+      'SELECT id FROM users WHERE app_id = $1 AND (email = $2 OR ($3::text IS NOT NULL AND username = $3)) LIMIT 1',
+      [appId, normalizedEmail, normalizedUsername]
+    );
+    if (dupCheck.rows.length > 0) {
+      return res.status(409).json({ success: false, message: 'A user with this email or username already exists in this app' });
+    }
 
     const bcrypt = require('bcryptjs');
     const salt = await bcrypt.genSalt(10);
     const hash = await bcrypt.hash(password, salt);
 
-    let userExtra = extra !== undefined ? extra : extra_fields;
-    if (typeof userExtra === 'string') {
-      try {
-        userExtra = JSON.parse(userExtra);
-      } catch (_) {
-        userExtra = {};
-      }
-    }
-    if (!userExtra || typeof userExtra !== 'object' || Array.isArray(userExtra)) {
-      userExtra = {};
+    const userExtra = buildUserExtraPayload(req.body, owner.rows[0].extra_fields);
+    const hasCol = await hasCreatedManuallyColumn();
+    if (!hasCol) {
+      userExtra._created_manually = true;
     }
 
-    // Also pick up any top-level keys matching app's extra_fields
-    const appExtraFields = Array.isArray(owner.rows[0].extra_fields) ? owner.rows[0].extra_fields : [];
-    for (const f of appExtraFields) {
-      if (req.body[f.name] !== undefined && userExtra[f.name] === undefined) {
-        userExtra[f.name] = req.body[f.name];
-      }
-    }
+    const insert = hasCol
+      ? await pool.query(`
+          INSERT INTO users (app_id, email, password_hash, name, username, email_verified, extra, created_manually, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, true, NOW(), NOW())
+          RETURNING id, email, name, username, email_verified, is_blocked, extra, created_manually, created_at
+        `, [appId, normalizedEmail, hash, normalizedName, normalizedUsername, isVerified, JSON.stringify(userExtra)])
+      : await pool.query(`
+          INSERT INTO users (app_id, email, password_hash, name, username, email_verified, extra, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW(), NOW())
+          RETURNING id, email, name, username, email_verified, is_blocked, extra, created_at
+        `, [appId, normalizedEmail, hash, normalizedName, normalizedUsername, isVerified, JSON.stringify(userExtra)]);
 
-    const insert = await pool.query(`
-      INSERT INTO users (app_id, email, password_hash, name, username, email_verified, extra, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW(), NOW())
-      RETURNING id, email, name, username, email_verified, extra, created_at
-    `, [appId, email.toLowerCase(), hash, name, username, email_verified, JSON.stringify(userExtra)]);
-
-    res.status(201).json({ success: true, data: insert.rows[0] });
+    res.status(201).json({ success: true, data: formatUserRow(insert.rows[0]) });
   } catch (err) {
     console.error('createAppUser error', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * Update a manually created user for an app (developer action)
+ */
+const updateAppUser = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { appId, userId } = req.params;
+
+    const owner = await pool.query('SELECT id, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
+    if (!owner.rows.length) return res.status(404).json({ success: false, message: 'App not found' });
+
+    const hasCol = await hasCreatedManuallyColumn();
+    const userRes = await pool.query(
+      `SELECT id, email, name, username, email_verified, is_blocked, extra${hasCol ? ', created_manually' : ''} FROM users WHERE id = $1 AND app_id = $2`,
+      [userId, appId]
+    );
+    if (!userRes.rows.length) return res.status(404).json({ success: false, message: 'User not found' });
+
+    const existing = formatUserRow(userRes.rows[0]);
+    if (!existing.created_manually) {
+      return res.status(403).json({ success: false, message: 'Only manually created users can be edited here' });
+    }
+
+    const { email, password, name, username, email_verified, is_blocked } = req.body;
+    const updates = [];
+    const params = [];
+    let idx = 1;
+
+    if (email !== undefined) {
+      const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (!normalizedEmail) return res.status(400).json({ success: false, message: 'Email cannot be empty' });
+      const dupEmail = await pool.query('SELECT id FROM users WHERE app_id = $1 AND email = $2 AND id != $3 LIMIT 1', [appId, normalizedEmail, userId]);
+      if (dupEmail.rows.length) return res.status(409).json({ success: false, message: 'Another user with this email already exists' });
+      updates.push(`email = $${idx++}`);
+      params.push(normalizedEmail);
+    }
+
+    if (name !== undefined) {
+      updates.push(`name = $${idx++}`);
+      params.push(typeof name === 'string' && name.trim() ? name.trim() : null);
+    }
+
+    if (username !== undefined) {
+      const normalizedUsername = typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : null;
+      if (normalizedUsername) {
+        const dupUser = await pool.query('SELECT id FROM users WHERE app_id = $1 AND username = $2 AND id != $3 LIMIT 1', [appId, normalizedUsername, userId]);
+        if (dupUser.rows.length) return res.status(409).json({ success: false, message: 'Another user with this username already exists' });
+      }
+      updates.push(`username = $${idx++}`);
+      params.push(normalizedUsername);
+    }
+
+    if (typeof password === 'string' && password.trim().length > 0) {
+      const bcrypt = require('bcryptjs');
+      const salt = await bcrypt.genSalt(10);
+      const hash = await bcrypt.hash(password.trim(), salt);
+      updates.push(`password_hash = $${idx++}`);
+      params.push(hash);
+    }
+
+    if (email_verified !== undefined) {
+      updates.push(`email_verified = $${idx++}`);
+      params.push(email_verified === true || email_verified === 'true');
+    }
+
+    if (is_blocked !== undefined) {
+      updates.push(`is_blocked = $${idx++}`);
+      params.push(is_blocked === true || is_blocked === 'true');
+    }
+
+    const hasExtraInput =
+      req.body.extra !== undefined ||
+      req.body.extra_fields !== undefined ||
+      (Array.isArray(owner.rows[0].extra_fields) && owner.rows[0].extra_fields.some(f => f && req.body[f.name] !== undefined));
+
+    if (hasExtraInput) {
+      const nextExtra = buildUserExtraPayload(req.body, owner.rows[0].extra_fields, existing.extra);
+      if (!hasCol) {
+        nextExtra._created_manually = true;
+      }
+      updates.push(`extra = $${idx++}::jsonb`);
+      params.push(JSON.stringify(nextExtra));
+    }
+
+    if (updates.length === 0) {
+      return res.json({ success: true, data: existing });
+    }
+
+    params.push(userId, appId);
+    const updatedRes = await pool.query(`
+      UPDATE users
+      SET ${updates.join(', ')}, updated_at = NOW()
+      WHERE id = $${idx++} AND app_id = $${idx}
+      RETURNING id, email, name, username, email_verified, is_blocked, last_login, extra, created_at${hasCol ? ', created_manually' : ''}
+    `, params);
+
+    res.json({ success: true, data: formatUserRow(updatedRes.rows[0]) });
+  } catch (err) {
+    console.error('updateAppUser error', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * Delete a manually created user for an app (developer action)
+ */
+const deleteAppUser = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { appId, userId } = req.params;
+
+    const owner = await pool.query('SELECT id FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
+    if (!owner.rows.length) return res.status(404).json({ success: false, message: 'App not found' });
+
+    const hasCol = await hasCreatedManuallyColumn();
+    const userRes = await pool.query(
+      `SELECT id, extra${hasCol ? ', created_manually' : ''} FROM users WHERE id = $1 AND app_id = $2`,
+      [userId, appId]
+    );
+    if (!userRes.rows.length) return res.status(404).json({ success: false, message: 'User not found' });
+
+    const existing = formatUserRow(userRes.rows[0]);
+    if (!existing.created_manually) {
+      return res.status(403).json({ success: false, message: 'Only manually created users can be deleted here' });
+    }
+
+    await pool.query('DELETE FROM users WHERE id = $1 AND app_id = $2', [userId, appId]);
+
+    res.json({ success: true, message: 'Manually created user deleted successfully' });
+  } catch (err) {
+    console.error('deleteAppUser error', err);
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -1539,14 +1732,8 @@ const exportUsersCSV = async (req, res) => {
     `, [appId]);
 
     const formattedUsers = usersResult.rows.map(row => {
-      let userExtra = row.extra;
-      if (typeof userExtra === 'string') {
-        try {
-          userExtra = JSON.parse(userExtra);
-        } catch (_) {
-          userExtra = {};
-        }
-      }
+      let userExtra = parseUserExtra(row.extra);
+      delete userExtra._created_manually;
       if (userExtra && typeof userExtra === 'object') {
         Object.keys(userExtra).forEach(k => extraFieldKeysSet.add(k));
       }
@@ -1885,6 +2072,8 @@ module.exports = {
   listAppUsers,
   getUserLoginHistory,
   createAppUser,
+  updateAppUser,
+  deleteAppUser,
   setUserBlocked,
   getAppUsage,
   getDashboard,

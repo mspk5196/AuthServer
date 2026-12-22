@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
 import { api } from '../../utils/api';
+import { useAuth } from '../../context/AuthContext';
 import Badge from '../../components/UI/Badge';
 import { Check, Loader2, Sparkles, ArrowRight } from 'lucide-react';
 
@@ -19,6 +19,7 @@ const buildFallbackFeatures = (f) => {
 };
 
 const Pricing = () => {
+  const { openAuthModal } = useAuth();
   const [grouped, setGrouped] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -143,9 +144,10 @@ const Pricing = () => {
                       </div>
 
                       <div className="mt-8 pt-4">
-                        <Link
-                          to="/register"
-                          className={`flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-bold transition-all ${
+                        <button
+                          type="button"
+                          onClick={() => openAuthModal('register')}
+                          className={`flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-bold transition-all cursor-pointer ${
                             isFree
                               ? 'bg-slate-100 text-slate-800 hover:bg-slate-200'
                               : 'bg-gradient-to-r from-indigo-600 to-indigo-500 text-white shadow-md shadow-indigo-600/20 hover:from-indigo-500 hover:to-indigo-400'
@@ -153,7 +155,7 @@ const Pricing = () => {
                         >
                           {isFree ? 'Get Started Free' : `Choose ${plan.name}`}
                           <ArrowRight className="h-4 w-4" />
-                        </Link>
+                        </button>
                       </div>
                     </div>
                   );

@@ -10,6 +10,8 @@ const {
   listAppUsers,
   getUserLoginHistory,
   createAppUser,
+  updateAppUser,
+  deleteAppUser,
   setUserBlocked,
   getAppUsage,
   getDashboard,
@@ -54,6 +56,8 @@ router.get('/users/:appId/export-csv', authenticateToken, exportUsersCSV);
 router.get('/users/:appId', authenticateToken, listAppUsers);
 router.get('/users/:appId/:userId/logins', authenticateToken, getUserLoginHistory);
 router.post('/users/:appId', authenticateToken, createAppUser);
+router.put('/users/:appId/:userId', authenticateToken, updateAppUser);
+router.delete('/users/:appId/:userId', authenticateToken, deleteAppUser);
 router.put('/users/:appId/:userId/block', authenticateToken, setUserBlocked);
 router.get('/usage/:appId', authenticateToken, getAppUsage);
 

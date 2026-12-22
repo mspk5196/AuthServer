@@ -21,7 +21,8 @@ import {
   ExternalLink,
   Eye,
   Info,
-  Tag
+  Tag,
+  Pencil
 } from 'lucide-react';
 
 export default function AppDetails() {
@@ -42,8 +43,11 @@ export default function AppDetails() {
   
   // Modal State
   const [showModal, setShowModal] = useState(false);
-  const [newUser, setNewUser] = useState({ email: '', password: '', name: '' });
+  const [newUser, setNewUser] = useState({ email: '', password: '', name: '', username: '', email_verified: false, extra: {} });
   const [creatingUser, setCreatingUser] = useState(false);
+  const [editingUser, setEditingUser] = useState(null);
+  const [savingEditUser, setSavingEditUser] = useState(false);
+  const [deletingUserId, setDeletingUserId] = useState(null);
   
   // Email Management State
   const [showEditEmailModal, setShowEditEmailModal] = useState(false);
@@ -206,25 +210,250 @@ export default function AppDetails() {
     }
   }
 
+  const coerceExtraForSubmit = (extraMap, configuredFields = []) => {
+    const fieldTypes = {};
+    if (Array.isArray(configuredFields)) {
+      configuredFields.forEach((f) => {
+        if (f && f.name) fieldTypes[f.name] = f.type || 'text';
+      });
+    }
+    const result = {};
+    Object.entries(extraMap || {}).forEach(([k, val]) => {
+      if (val === undefined || val === '') return;
+      const type = fieldTypes[k];
+      if (type === 'integer') {
+        const parsed = Number(val);
+        result[k] = Number.isNaN(parsed) ? val : parsed;
+      } else if (type === 'boolean') {
+        result[k] = val === true || val === 'true';
+      } else if (type === 'json') {
+        if (typeof val === 'string') {
+          try {
+            result[k] = JSON.parse(val);
+          } catch (_) {
+            result[k] = val;
+          }
+        } else {
+          result[k] = val;
+        }
+      } else {
+        result[k] = val;
+      }
+    });
+    return result;
+  };
+
+  const renderDynamicExtraInputs = (extraMap, onChangeMap, configuredFields = [], includeExistingKeys = false) => {
+    const fieldDefs = [];
+    const seen = new Set();
+
+    if (Array.isArray(configuredFields)) {
+      configuredFields.forEach((f) => {
+        if (!f || !f.name || seen.has(f.name)) return;
+        seen.add(f.name);
+        fieldDefs.push({
+          name: f.name,
+          label: f.label || f.name,
+          type: f.type || 'text',
+        });
+      });
+    }
+
+    if (includeExistingKeys && extraMap && typeof extraMap === 'object') {
+      Object.keys(extraMap).forEach((k) => {
+        if (!k || seen.has(k)) return;
+        seen.add(k);
+        const val = extraMap[k];
+        fieldDefs.push({
+          name: k,
+          label: k,
+          type: typeof val === 'boolean' ? 'boolean' : typeof val === 'number' ? 'integer' : (val && typeof val === 'object') ? 'json' : 'text',
+        });
+      });
+    }
+
+    if (fieldDefs.length === 0) return null;
+
+    return (
+      <div className="space-y-3 pt-2 border-t border-slate-100">
+        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+          App Custom Fields
+        </div>
+        {fieldDefs.map((f) => {
+          const currentVal = extraMap?.[f.name];
+          if (f.type === 'boolean') {
+            return (
+              <label key={f.name} className="flex items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-xl cursor-pointer">
+                <span className="font-bold text-slate-700">{f.label}</span>
+                <input
+                  type="checkbox"
+                  checked={currentVal === true || currentVal === 'true'}
+                  onChange={(e) => onChangeMap({ ...(extraMap || {}), [f.name]: e.target.checked })}
+                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                />
+              </label>
+            );
+          }
+
+          if (f.type === 'json') {
+            const strVal = typeof currentVal === 'object' && currentVal !== null
+              ? JSON.stringify(currentVal, null, 2)
+              : (currentVal ?? '');
+            return (
+              <div key={f.name}>
+                <label className="block font-bold text-slate-700 mb-1.5">{f.label} (JSON)</label>
+                <textarea
+                  rows={2}
+                  placeholder='{"key": "value"}'
+                  value={strVal}
+                  onChange={(e) => onChangeMap({ ...(extraMap || {}), [f.name]: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                />
+              </div>
+            );
+          }
+
+          return (
+            <div key={f.name}>
+              <label className="block font-bold text-slate-700 mb-1.5">{f.label}</label>
+              <input
+                type={f.type === 'integer' ? 'number' : f.type === 'date' ? 'date' : 'text'}
+                placeholder={`Enter ${f.label}`}
+                value={currentVal ?? ''}
+                onChange={(e) => onChangeMap({ ...(extraMap || {}), [f.name]: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+              />
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   async function handleCreateUserSubmit(e) {
     e.preventDefault();
     if (!newUser.email || !newUser.password) return;
 
     setCreatingUser(true);
     try {
-      const resp = await api.post(`/apps/users/${appId}`, newUser, token);
+      const payload = {
+        email: newUser.email,
+        password: newUser.password,
+        name: newUser.name,
+        username: newUser.username,
+        email_verified: !!newUser.email_verified,
+        extra: coerceExtraForSubmit(newUser.extra, app?.app?.extra_fields || []),
+      };
+      const resp = await api.post(`/apps/users/${appId}`, payload, token);
       if (resp.success) {
         setShowModal(false);
-        setNewUser({ email: '', password: '', name: '' });
+        setNewUser({ email: '', password: '', name: '', username: '', email_verified: false, extra: {} });
         fetchUsers();
+        fetchDetails();
       } else {
         alert(resp.message || 'Failed to create user');
       }
     } catch (err) {
       console.error(err);
-      alert('Failed to create user request');
+      alert(err.message || 'Failed to create user request');
     } finally {
       setCreatingUser(false);
+    }
+  }
+
+  function openEditUserModal(u) {
+    const formattedExtra = {};
+    if (u.extra && typeof u.extra === 'object') {
+      Object.entries(u.extra).forEach(([k, v]) => {
+        formattedExtra[k] = typeof v === 'object' && v !== null ? JSON.stringify(v, null, 2) : v;
+      });
+    }
+    setEditingUser({
+      id: u.id,
+      email: u.email || '',
+      password: '',
+      name: u.name || '',
+      username: u.username || '',
+      email_verified: !!u.email_verified,
+      is_blocked: !!u.is_blocked,
+      extra: formattedExtra,
+    });
+  }
+
+  async function handleUpdateUserSubmit(e) {
+    e.preventDefault();
+    if (!editingUser || !editingUser.email) return;
+
+    setSavingEditUser(true);
+    try {
+      const payload = {
+        email: editingUser.email,
+        name: editingUser.name,
+        username: editingUser.username,
+        email_verified: !!editingUser.email_verified,
+        is_blocked: !!editingUser.is_blocked,
+        extra: coerceExtraForSubmit(editingUser.extra, app?.app?.extra_fields || []),
+      };
+      if (editingUser.password && editingUser.password.trim()) {
+        payload.password = editingUser.password.trim();
+      }
+
+      const resp = await api.put(`/apps/users/${appId}/${editingUser.id}`, payload, token);
+      if (resp.success) {
+        if (selectedUserForDetails?.id === editingUser.id && resp.data) {
+          setSelectedUserForDetails(resp.data);
+        }
+        setEditingUser(null);
+        fetchUsers();
+        fetchDetails();
+      } else {
+        alert(resp.message || 'Failed to update user');
+      }
+    } catch (err) {
+      console.error(err);
+      alert(err.message || 'Failed to update user');
+    } finally {
+      setSavingEditUser(false);
+    }
+  }
+
+  async function markUserVerified(u) {
+    try {
+      const resp = await api.put(`/apps/users/${appId}/${u.id}`, { email_verified: true }, token);
+      if (resp.success) {
+        if (selectedUserForDetails?.id === u.id && resp.data) {
+          setSelectedUserForDetails(resp.data);
+        }
+        fetchUsers();
+        fetchDetails();
+      }
+    } catch (err) {
+      console.error(err);
+      setError(err.message || 'Failed to mark user as verified');
+    }
+  }
+
+  async function deleteManualUser(u) {
+    if (!window.confirm(`Delete manually created user "${u.email}"? This action cannot be undone.`)) {
+      return;
+    }
+    setDeletingUserId(u.id);
+    try {
+      const resp = await api.delete(`/apps/users/${appId}/${u.id}`, token);
+      if (resp.success) {
+        if (selectedUserForDetails?.id === u.id) {
+          setSelectedUserForDetails(null);
+        }
+        fetchUsers();
+        fetchDetails();
+      } else {
+        alert(resp.message || 'Failed to delete user');
+      }
+    } catch (err) {
+      console.error(err);
+      alert(err.message || 'Failed to delete user');
+    } finally {
+      setDeletingUserId(null);
     }
   }
 
@@ -491,7 +720,6 @@ export default function AppDetails() {
                   <th className="px-4 py-3.5">Name</th>
                   <th className="px-4 py-3.5">Username</th>
                   <th className="px-4 py-3.5">Verified</th>
-                  <th className="px-4 py-3.5">MFA</th>
                   <th className="px-4 py-3.5">Status</th>
                   <th className="px-4 py-3.5 text-right">Actions</th>
                 </tr>
@@ -499,7 +727,16 @@ export default function AppDetails() {
               <tbody className="divide-y divide-slate-100 font-medium">
                 {users.map((u) => (
                   <tr key={u.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="px-4 py-3 font-bold text-slate-900">{u.email}</td>
+                    <td className="px-4 py-3 font-bold text-slate-900">
+                      <div className="flex items-center gap-1.5">
+                        <span>{u.email}</span>
+                        {u.created_manually && (
+                          <span className="inline-flex px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-600 border border-indigo-200 text-[9px] font-bold uppercase tracking-wider">
+                            Manual
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className="px-4 py-3 text-slate-600">{u.name || '—'}</td>
                     <td className="px-4 py-3 text-slate-600 font-mono">{u.username || '—'}</td>
                     <td className="px-4 py-3">
@@ -524,7 +761,7 @@ export default function AppDetails() {
                         {u.is_blocked ? 'Blocked' : 'Active'}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           onClick={() => setSelectedUserForDetails(u)}
@@ -534,6 +771,26 @@ export default function AppDetails() {
                           <Eye className="w-3 h-3" />
                           <span>Details</span>
                         </button>
+                        {u.created_manually && !u.email_verified && (
+                          <button
+                            onClick={() => markUserVerified(u)}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-[11px] transition-all cursor-pointer flex items-center gap-1"
+                            title="Mark email as verified"
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                            <span>Verify</span>
+                          </button>
+                        )}
+                        {u.created_manually && (
+                          <button
+                            onClick={() => openEditUserModal(u)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 font-bold text-[11px] transition-all cursor-pointer flex items-center gap-1"
+                            title="Edit manually created user"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => viewLogins(u.id, u.email)}
                           className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] transition-all cursor-pointer"
@@ -550,6 +807,17 @@ export default function AppDetails() {
                         >
                           {u.is_blocked ? 'Unblock' : 'Block'}
                         </button>
+                        {u.created_manually && (
+                          <button
+                            onClick={() => deleteManualUser(u)}
+                            disabled={deletingUserId === u.id}
+                            className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] transition-all cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                            title="Delete manually created user"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -615,7 +883,7 @@ export default function AppDetails() {
               </button>
             </div>
 
-            <form onSubmit={handleCreateUserSubmit} className="p-6 space-y-4 text-xs">
+            <form onSubmit={handleCreateUserSubmit} className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
               <div>
                 <label className="block font-bold text-slate-700 mb-1.5">Email Address *</label>
                 <input
@@ -640,16 +908,49 @@ export default function AppDetails() {
                 />
               </div>
 
-              <div>
-                <label className="block font-bold text-slate-700 mb-1.5">Full Name (Optional)</label>
-                <input
-                  type="text"
-                  placeholder="Jane Doe"
-                  value={newUser.name}
-                  onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1.5">Full Name (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="Jane Doe"
+                    value={newUser.name}
+                    onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1.5">Username (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="janedoe"
+                    value={newUser.username}
+                    onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                  />
+                </div>
               </div>
+
+              <label className="flex items-center justify-between gap-2 p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl cursor-pointer">
+                <div>
+                  <span className="font-bold text-emerald-900 block">Mark Email as Verified</span>
+                  <span className="text-[11px] text-emerald-700">Skip email verification for this manually created user.</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={!!newUser.email_verified}
+                  onChange={(e) => setNewUser({ ...newUser, email_verified: e.target.checked })}
+                  className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 h-4 w-4"
+                />
+              </label>
+
+              {renderDynamicExtraInputs(
+                newUser.extra,
+                (nextExtra) => setNewUser({ ...newUser, extra: nextExtra }),
+                app?.app?.extra_fields || [],
+                false
+              )}
 
               <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
                 <button
@@ -909,18 +1210,51 @@ export default function AppDetails() {
             </div>
 
             {/* Modal Footer */}
-            <div className="flex items-center justify-between border-t border-slate-100 px-6 py-4 bg-slate-50/50">
-              <button
-                type="button"
-                onClick={() => {
-                  viewLogins(selectedUserForDetails.id, selectedUserForDetails.email);
-                  setSelectedUserForDetails(null);
-                }}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all shadow-2xs cursor-pointer flex items-center gap-1.5"
-              >
-                <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                <span>View Login History</span>
-              </button>
+            <div className="flex items-center justify-between gap-2 flex-wrap border-t border-slate-100 px-6 py-4 bg-slate-50/50">
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    viewLogins(selectedUserForDetails.id, selectedUserForDetails.email);
+                    setSelectedUserForDetails(null);
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all shadow-2xs cursor-pointer flex items-center gap-1.5"
+                >
+                  <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>View Login History</span>
+                </button>
+                {selectedUserForDetails.created_manually && !selectedUserForDetails.email_verified && (
+                  <button
+                    type="button"
+                    onClick={() => markUserVerified(selectedUserForDetails)}
+                    className="px-3.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Mark Verified</span>
+                  </button>
+                )}
+                {selectedUserForDetails.created_manually && (
+                  <button
+                    type="button"
+                    onClick={() => openEditUserModal(selectedUserForDetails)}
+                    className="px-3.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-700 font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Edit User</span>
+                  </button>
+                )}
+                {selectedUserForDetails.created_manually && (
+                  <button
+                    type="button"
+                    onClick={() => deleteManualUser(selectedUserForDetails)}
+                    disabled={deletingUserId === selectedUserForDetails.id}
+                    className="px-3.5 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete User</span>
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setSelectedUserForDetails(null)}
@@ -929,6 +1263,126 @@ export default function AppDetails() {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Manually Created User Modal */}
+      {editingUser && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-200"
+          onClick={() => setEditingUser(null)}
+        >
+          <div
+            className="relative w-full max-w-md rounded-3xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-amber-50 text-amber-600 border border-amber-200">
+                  <Pencil className="w-4 h-4" />
+                </div>
+                <h2 className="text-base font-bold text-slate-900">Edit Manual User</h2>
+              </div>
+              <button
+                onClick={() => setEditingUser(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateUserSubmit} className="p-6 space-y-4 text-xs max-h-[75vh] overflow-y-auto">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1.5">Email Address *</label>
+                <input
+                  type="email"
+                  required
+                  value={editingUser.email}
+                  onChange={(e) => setEditingUser({ ...editingUser, email: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1.5">Full Name</label>
+                  <input
+                    type="text"
+                    value={editingUser.name}
+                    onChange={(e) => setEditingUser({ ...editingUser, name: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1.5">Username</label>
+                  <input
+                    type="text"
+                    value={editingUser.username}
+                    onChange={(e) => setEditingUser({ ...editingUser, username: e.target.value })}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1.5">New Password (Optional)</label>
+                <input
+                  type="password"
+                  placeholder="Leave blank to keep existing password"
+                  value={editingUser.password}
+                  onChange={(e) => setEditingUser({ ...editingUser, password: e.target.value })}
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex items-center justify-between gap-2 p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-xl cursor-pointer">
+                  <span className="font-bold text-emerald-900">Email Verified</span>
+                  <input
+                    type="checkbox"
+                    checked={!!editingUser.email_verified}
+                    onChange={(e) => setEditingUser({ ...editingUser, email_verified: e.target.checked })}
+                    className="rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 h-4 w-4"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 p-2.5 bg-rose-50/70 border border-rose-200 rounded-xl cursor-pointer">
+                  <span className="font-bold text-rose-900">Blocked</span>
+                  <input
+                    type="checkbox"
+                    checked={!!editingUser.is_blocked}
+                    onChange={(e) => setEditingUser({ ...editingUser, is_blocked: e.target.checked })}
+                    className="rounded border-rose-300 text-rose-600 focus:ring-rose-500 h-4 w-4"
+                  />
+                </label>
+              </div>
+
+              {renderDynamicExtraInputs(
+                editingUser.extra,
+                (nextExtra) => setEditingUser({ ...editingUser, extra: nextExtra }),
+                app?.app?.extra_fields || [],
+                true
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingUser(null)}
+                  disabled={savingEditUser}
+                  className="px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 font-bold transition-all cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditUser}
+                  className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold transition-all shadow-xs cursor-pointer disabled:opacity-60"
+                >
+                  {savingEditUser && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  {savingEditUser ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -54,7 +54,11 @@ if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_CORS === 'true')
 // Trust reverse proxy (nginx/Docker) so req.ip returns the real client IP from X-Forwarded-For
 app.set('trust proxy', true);
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ extended: true }));
 app.use(helmet());
 

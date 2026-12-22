@@ -1,5 +1,6 @@
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
@@ -10,6 +11,9 @@ process.env.AES_SECRET_KEY_PASSWORD =
   '96FD20C91162FF0D541F9340152820455F7407EA513EE4CC98EC7C5B47B68091';
 process.env.AES_IV_PASSWORD =
   process.env.AES_IV_PASSWORD || 'EA9015CDDE6C4755792536FF6E6B34AE';
+process.env.SECRET_ENCRYPTION_KEY =
+  process.env.SECRET_ENCRYPTION_KEY ||
+  'f4c0721d1d0afd225c0f54058258fb519d7a145fa20ac4531a7a5810659a2e99';
 process.env.BACKEND_URL = 'http://localhost:5002';
 
 // Mock DB, Redis, and Email Service Client before requiring controllers
@@ -69,6 +73,9 @@ function createMockRes() {
     },
     send(data) {
       this.body = data;
+      return this;
+    },
+    on() {
       return this;
     },
   };
@@ -548,5 +555,64 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(okRes.statusCode, 200);
     assert.equal(okRes.body.success, true);
     assert.equal(deleted, true);
+  });
+
+  it('verifyAppCredentials verifies HMAC-SHA256 using rawBody bytes for cross-language JSON serializers', async () => {
+    const rawSecret = 'as_test_secret_123456';
+    const key = Buffer.from(process.env.SECRET_ENCRYPTION_KEY, 'hex');
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const enc = cipher.update(rawSecret, 'utf8', 'hex') + cipher.final('hex');
+    const encryptedSecret = `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${enc}`;
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM dev_apps a')) {
+        return {
+          rows: [{
+            id: 'app-1',
+            developer_id: 'dev-1',
+            api_key: 'ak_test',
+            api_secret_encrypted: encryptedSecret,
+          }],
+        };
+      }
+      if (sql.includes('FROM developer_plan_registrations')) {
+        return { rows: [{ features: {} }] };
+      }
+      return { rows: [] };
+    };
+
+    // Python/Go/Java style JSON with spaces and different key order than JSON.stringify(parsed)
+    const rawJson = Buffer.from('{ "password" : "secret", "email" : "user@example.com" }', 'utf8');
+    const parsedBody = JSON.parse(rawJson.toString('utf8'));
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const pathname = '/api/v1/ak_test/auth/login';
+    const bodyHash = crypto.createHash('sha256').update(rawJson).digest('hex');
+    const signature = crypto
+      .createHmac('sha256', rawSecret)
+      .update(`POST:${pathname}:${timestamp}:${bodyHash}`)
+      .digest('hex');
+
+    let nextCalled = false;
+    const res = createMockRes();
+    await publicApi.verifyAppCredentials(
+      {
+        method: 'POST',
+        baseUrl: '/api/v1',
+        path: '/ak_test/auth/login',
+        params: { apiKey: 'ak_test' },
+        body: parsedBody,
+        rawBody: rawJson,
+        headers: {
+          'x-api-key': 'ak_test',
+          'x-timestamp': timestamp,
+          'x-signature': signature,
+        },
+      },
+      res,
+      () => { nextCalled = true; }
+    );
+
+    assert.equal(nextCalled, true);
   });
 });

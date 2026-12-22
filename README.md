@@ -85,7 +85,7 @@ if (resp.mfa_required) {
 }
 ```
 
-See [Docs/MFA_FOR_DEVS.md](Docs/MFA_FOR_DEVS.md), [Docs/DEVELOPER_MFA.md](Docs/DEVELOPER_MFA.md), and [Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md](Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md) for detailed guides.
+See [Docs/MFA_FOR_DEVS.md](Docs/MFA_FOR_DEVS.md), [Docs/DEVELOPER_MFA.md](Docs/DEVELOPER_MFA.md), [Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md](Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md), and [Docs/openapi.yaml](Docs/openapi.yaml) (`GET /api/v1/openapi.yaml`) for non-Node REST/HMAC integration (Go, Spring Boot, Python, etc.).
 
 ---
 

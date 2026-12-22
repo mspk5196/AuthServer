@@ -2437,6 +2437,97 @@ Always validate email format, password strength, etc. before sending to server.
 
 ---
 
+## Language-Agnostic REST API & HMAC Signing (Go, Spring Boot, Python, etc.)
+
+If your backend is built with **Go**, **Java / Spring Boot**, **Python**, **.NET**, or **Rust** instead of Node.js, you can call the Auth Server HTTP+JSON API directly or generate a typed client from the OpenAPI 3.1 spec:
+
+- **OpenAPI 3.1 Spec**: `GET /api/v1/openapi.yaml` (or `Docs/openapi.yaml` in the repo)
+- **Codegen tools**: `oapi-codegen` (Go), `openapi-generator` (Spring Boot / Java / Python / C#)
+
+### HMAC-SHA256 Request Signing
+
+Include these headers on every `/api/v1/{apiKey}/*` request:
+
+| Header | Value |
+|--------|-------|
+| `X-API-Key` | Your app `ak_...` key |
+| `X-Timestamp` | Current Unix timestamp in seconds (`±300s` window) |
+| `X-Signature` | Lowercase hex `HMAC_SHA256(apiSecret, "{METHOD}:{PATHNAME}:{TIMESTAMP}:{SHA256(rawBody)}")` |
+
+Where `PATHNAME` is `/api/v1/{apiKey}/...` (without query string) and `SHA256(rawBody)` is the lowercase hex SHA-256 digest of the **exact raw UTF-8 request body bytes** (or `SHA256("")` when the body is empty).
+
+### Go Example (`net/http` + `crypto/hmac`)
+
+```go
+package authclient
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+func SignedRequest(baseURL, apiKey, apiSecret, method, endpoint string, rawBody []byte, bearerToken string) (*http.Response, error) {
+	pathname := fmt.Sprintf("/api/v1/%s%s", apiKey, endpoint)
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+
+	bodySum := sha256.Sum256(rawBody)
+	message := fmt.Sprintf("%s:%s:%s:%s", method, pathname, timestamp, hex.EncodeToString(bodySum[:]))
+
+	mac := hmac.New(sha256.New, []byte(apiSecret))
+	mac.Write([]byte(message))
+	signature := hex.EncodeToString(mac.Sum(nil))
+
+	var bodyReader io.Reader
+	if len(rawBody) > 0 {
+		bodyReader = bytes.NewReader(rawBody)
+	}
+	req, err := http.NewRequest(method, baseURL+pathname, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("X-Timestamp", timestamp)
+	req.Header.Set("X-Signature", signature)
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	return http.DefaultClient.Do(req)
+}
+```
+
+### Spring Boot / Java Example (`RestClient` + `Mac`)
+
+```java
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.HexFormat;
+import org.springframework.http.MediaType;
+import org.springframework.web.client.RestClient;
+
+public class AuthServerSigner {
+    public static String sign(String apiSecret, String method, String pathname, String timestamp, byte[] rawBody) throws Exception {
+        byte[] bodyHash = MessageDigest.getInstance("SHA-256").digest(rawBody);
+        String message = method.toUpperCase() + ":" + pathname + ":" + timestamp + ":" + HexFormat.of().formatHex(bodyHash);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(apiSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+    }
+}
+```
+
+---
+
 ## Support
 
 For questions or issues:

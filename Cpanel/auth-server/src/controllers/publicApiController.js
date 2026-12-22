@@ -228,8 +228,10 @@ const verifyAppCredentials = async (req, res, next) => {
 
       try {
         const rawSecret = decryptSecret(app.api_secret_encrypted);
-        const bodyStr = req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : '';
-        const bodyHash = crypto.createHash('sha256').update(bodyStr).digest('hex');
+        const bodyInput = req.rawBody !== undefined
+          ? (req.rawBody.length > 0 ? req.rawBody : '')
+          : (req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : '');
+        const bodyHash = crypto.createHash('sha256').update(bodyInput).digest('hex');
         const pathname = req.baseUrl + req.path;
         const message = `${req.method.toUpperCase()}:${pathname}:${xTimestamp}:${bodyHash}`;
         const expected = crypto.createHmac('sha256', rawSecret).update(message).digest('hex');

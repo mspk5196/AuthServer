@@ -720,7 +720,6 @@ export default function AppDetails() {
                   <th className="px-4 py-3.5">Name</th>
                   <th className="px-4 py-3.5">Username</th>
                   <th className="px-4 py-3.5">Verified</th>
-                  <th className="px-4 py-3.5">MFA</th>
                   <th className="px-4 py-3.5">Status</th>
                   <th className="px-4 py-3.5 text-right">Actions</th>
                 </tr>
@@ -762,8 +761,8 @@ export default function AppDetails() {
                         {u.is_blocked ? 'Blocked' : 'Active'}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <div className="flex items-center justify-end gap-1.5">
                         <button
                           onClick={() => setSelectedUserForDetails(u)}
                           className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[11px] transition-all cursor-pointer flex items-center gap-1"

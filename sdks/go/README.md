@@ -2,6 +2,8 @@
 
 Zero-dependency Go client and `net/http` middleware for MSPK Auth Server with automatic HMAC-SHA256 request signing.
 
+> **Security Warning:** This SDK and your `MSPK_API_SECRET` must **only** be used in your backend server. Never expose API secrets in frontend or mobile apps — always load credentials from server environment variables / `.env` files.
+
 ## Usage
 
 ```go

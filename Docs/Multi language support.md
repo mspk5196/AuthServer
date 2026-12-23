@@ -42,7 +42,7 @@ The Auth Server public API (`/api/v1/:apiKey/*` in [publicApiRoutes.js](file:///
 
 ### Phase 4: Native SDK Packages (Optional / Priority Order)
 Build lightweight, zero/minimal-dependency native packages mirroring `@mspkapps/auth-client`:
-1. **Go module** (`github.com/mspk5196/auth-client-go`): `Client`, HMAC signer, MFA helpers, and `net/http` / Gin middleware.
+1. **Go module** (`github.com/MSPK-APPS/auth-client-go`): `Client`, HMAC signer, MFA helpers, and `net/http` / Gin middleware.
 2. **Java / Spring Boot starter** (`in.mspkapps:auth-client-spring-boot-starter` on Maven Central / GitHub Packages): auto-configured `AuthServerClient`, properties (`mspk.auth.api-key`, `mspk.auth.api-secret`), and Spring Security `OncePerRequestFilter`.
 3. **Python package** (`mspk-auth-client` on PyPI): sync/async `AuthClient` + FastAPI/Flask helpers.
 

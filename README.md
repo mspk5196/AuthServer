@@ -61,7 +61,9 @@ AuthServer is a developer-focused authentication and user management platform. I
 
 ## 🛡️ Multi-Factor Authentication (MFA) Integration
 
-Integrate 2FA into any app via `@mspkapps/auth-client`:
+> **Security Warning (Backend-Only):** All AuthServer SDKs (`@mspkapps/auth-client`, `auth-client-go`, `auth-client-spring-boot-starter`, `mspk-auth-client`, `mspk-auth-proxy`) and `API Secret` credentials must **only** be used in your backend server. Never expose secrets in frontend or mobile client code — always store them in server `.env` / environment variables.
+
+Integrate 2FA into any app backend via `@mspkapps/auth-client`:
 
 ```javascript
 import authclient from '@mspkapps/auth-client';

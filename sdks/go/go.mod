@@ -1,3 +1,3 @@
-module github.com/mspk5196/auth-client-go
+module github.com/MSPK-APPS/auth-client-go
 
 go 1.22

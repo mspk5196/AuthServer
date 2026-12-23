@@ -1,5 +1,7 @@
 # MSPK Auth Server Spring Boot Starter (`auth-client-spring-boot-starter`)
 
+> **Security Warning:** This starter and your `MSPK_API_SECRET` must **only** be used on your backend server. Never embed secrets in frontend or mobile clients — always load them via environment variables / `.env` files.
+
 ## Configuration (`application.yml`)
 
 ```yaml

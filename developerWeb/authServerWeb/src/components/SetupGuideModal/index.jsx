@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
-import { X, Copy, Check, Terminal, Code2 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { X, Copy, Check, Terminal, Code2, Globe, ShieldAlert } from 'lucide-react';
 
-const LANGUAGES = [
+const BACKEND_LANGUAGES = [
   { id: 'node', label: 'Node.js' },
   { id: 'go', label: 'Go' },
   { id: 'springboot', label: 'Spring Boot' },
@@ -10,7 +11,16 @@ const LANGUAGES = [
   { id: 'openapi', label: 'OpenAPI / REST' },
 ];
 
-function buildGuides(apiKey = 'ak_your_app_key') {
+const GOOGLE_PLATFORMS = [
+  { id: 'web-react', label: 'Web (React / Next.js)' },
+  { id: 'web-angular', label: 'Web (Angular / JS)' },
+  { id: 'rn', label: 'React Native' },
+  { id: 'flutter', label: 'Flutter' },
+  { id: 'android', label: 'Android (Kotlin/Java)' },
+  { id: 'ios', label: 'iOS (Swift)' },
+];
+
+function buildBackendGuides(apiKey = 'ak_your_app_key') {
   const baseUrl = 'https://cpanel-backend.mspkapps.in/api/v1';
   return {
     node: {
@@ -41,6 +51,9 @@ if (loginResp.mfa_required) {
   const verified = await authClient.verifyMFA({ mfa_token: loginResp.mfa_token, code });
 }
 
+// Google Login (verify idToken sent from Web/Mobile client)
+const googleResp = await authClient.googleAuth(idToken);
+
 // Verify Bearer token in middleware
 const check = await authClient.verifyToken(bearerToken);
 if (check.valid) req.user = check.user;`,
@@ -53,7 +66,7 @@ if (check.valid) req.user = check.user;`,
       steps: [
         {
           heading: '1. Add Go Module',
-          code: 'go get github.com/mspk5196/auth-client-go@latest',
+          code: 'go get github.com/MSPK-APPS/auth-client-go@latest',
         },
         {
           heading: '2. Configure Environment',
@@ -83,7 +96,7 @@ http.Handle("/api/profile", client.RequireAuth(http.HandlerFunc(func(w http.Resp
       subtitle: 'Auto-configured Spring Boot starter with RestClient/HttpClient HMAC signing.',
       steps: [
         {
-          heading: '1. Add Maven Dependency (sdks/spring-boot)',
+          heading: '1. Add Maven Dependency (Maven Central)',
           code: `<dependency>\n  <groupId>in.mspkapps</groupId>\n  <artifactId>auth-client-spring-boot-starter</artifactId>\n  <version>0.1.0</version>\n</dependency>`,
         },
         {
@@ -191,8 +204,214 @@ Headers:
   };
 }
 
+function buildGoogleGuides(apiKey = 'ak_your_app_key') {
+  const baseUrl = 'https://cpanel-backend.mspkapps.in/api/v1';
+  const cpanelChecklist = `# 1. In Google Cloud Console -> APIs & Services -> Credentials:
+#    Create an OAuth 2.0 Client ID (Type: Web application).
+#    Add your web origin(s) to "Authorized JavaScript origins" (e.g. http://localhost:5173, https://yourapp.com).
+# 2. In AuthServer CPanel -> App Settings -> Authentication:
+#    Enable "Google Sign-In" and paste your Web Client ID & Client Secret.
+# 3. Your client obtains a Google idToken, sends it to YOUR backend, and your backend calls:
+#    POST ${baseUrl}/${apiKey}/auth/google   { "idToken": "<google_id_token>" }`;
+
+  return {
+    'web-react': {
+      title: 'Google Login — Web (React / Next.js)',
+      subtitle: 'Use @react-oauth/google on the frontend and forward credential (idToken) to your backend.',
+      steps: [
+        {
+          heading: '1. CPanel & Google Cloud Console Setup',
+          code: cpanelChecklist,
+        },
+        {
+          heading: '2. Install & Wrap App in GoogleOAuthProvider',
+          code: `npm install @react-oauth/google\n\n// App.jsx\nimport { GoogleOAuthProvider } from '@react-oauth/google';\n\n<GoogleOAuthProvider clientId={import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID}>\n  <App />\n</GoogleOAuthProvider>`,
+        },
+        {
+          heading: '3. Render GoogleLogin & Forward idToken to Your Backend',
+          code: `import { GoogleLogin } from '@react-oauth/google';
+
+<GoogleLogin
+  onSuccess={async (cred) => {
+    // cred.credential is the Google ID Token
+    const res = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: cred.credential }),
+    });
+    const data = await res.json();
+    // Handle data.mfa_required / data.mfa_setup_required or store session
+  }}
+  onError={() => console.error('Google Sign-In failed')}
+/>`,
+        },
+      ],
+    },
+    'web-angular': {
+      title: 'Google Login — Web (Angular / Vue / Vanilla JS)',
+      subtitle: 'Use Google Identity Services (GIS) in index.html to obtain an ID token on any web framework.',
+      steps: [
+        {
+          heading: '1. CPanel & Google Cloud Console Setup',
+          code: cpanelChecklist,
+        },
+        {
+          heading: '2. Load Google Identity Services Script (index.html)',
+          code: '<script src="https://accounts.google.com/gsi/client" async defer></script>',
+        },
+        {
+          heading: '3. Initialize GIS & Forward credential (idToken) to Your Backend',
+          code: `// Works in Angular ngOnInit(), Vue onMounted(), or plain JS
+window.google.accounts.id.initialize({
+  client_id: 'YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com',
+  callback: async (response) => {
+    // response.credential is the Google ID token
+    const res = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: response.credential }),
+    });
+    const data = await res.json();
+    // Handle MFA challenge or authenticated session
+  },
+});
+
+window.google.accounts.id.renderButton(
+  document.getElementById('google-btn'),
+  { theme: 'outline', size: 'large' }
+);`,
+        },
+      ],
+    },
+    rn: {
+      title: 'Google Login — React Native (Android & iOS)',
+      subtitle: 'Configure @react-native-google-signin/google-signin with your Web Client ID as webClientId.',
+      steps: [
+        {
+          heading: '1. CPanel & Google Cloud Console Setup',
+          code: `${cpanelChecklist}\n# Note: Also create Android (package + SHA-1) and iOS (Bundle ID) OAuth clients in Google Cloud,\n# but ALWAYS pass the WEB Client ID as webClientId in React Native so idToken is issued for your backend.`,
+        },
+        {
+          heading: '2. Install & Configure GoogleSignin',
+          code: `npm install @react-native-google-signin/google-signin
+
+import { GoogleSignin } from '@react-native-google-signin/google-signin';
+
+GoogleSignin.configure({
+  webClientId: 'YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com',
+  offlineAccess: false,
+});`,
+        },
+        {
+          heading: '3. Sign In & Send idToken to Your Backend',
+          code: `await GoogleSignin.hasPlayServices();
+const userInfo = await GoogleSignin.signIn();
+const idToken = userInfo?.data?.idToken || userInfo?.idToken;
+
+const res = await fetch('https://your-backend.com/api/auth/google', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ idToken }),
+});`,
+        },
+      ],
+    },
+    flutter: {
+      title: 'Google Login — Flutter (Dart)',
+      subtitle: 'Use google_sign_in with serverClientId set to your Web OAuth Client ID.',
+      steps: [
+        {
+          heading: '1. CPanel & Google Cloud Console Setup',
+          code: `${cpanelChecklist}\n# Add Android (SHA-1) & iOS (REVERSED_CLIENT_ID in Info.plist) clients in Google Cloud.`,
+        },
+        {
+          heading: '2. Add Dependency (pubspec.yaml)',
+          code: `dependencies:\n  google_sign_in: ^6.2.1\n  http: ^1.2.2`,
+        },
+        {
+          heading: '3. Authenticate & Forward idToken to Your Backend',
+          code: `import 'dart:convert';
+import 'package:google_sign_in/google_sign_in.dart';
+import 'package:http/http.dart' as http;
+
+final googleSignIn = GoogleSignIn(
+  serverClientId: 'YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com',
+  scopes: ['email', 'profile'],
+);
+
+final account = await googleSignIn.signIn();
+final auth = await account?.authentication;
+final idToken = auth?.idToken;
+
+final resp = await http.post(
+  Uri.parse('https://your-backend.com/api/auth/google'),
+  headers: {'Content-Type': 'application/json'},
+  body: jsonEncode({'idToken': idToken}),
+);`,
+        },
+      ],
+    },
+    android: {
+      title: 'Google Login — Android Native (Kotlin / Java)',
+      subtitle: 'Use Android Credential Manager (GetGoogleIdOption) with your Web Client ID.',
+      steps: [
+        {
+          heading: '1. Gradle Dependencies (app/build.gradle.kts)',
+          code: `implementation("androidx.credentials:credentials:1.3.0")
+implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
+implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")`,
+        },
+        {
+          heading: '2. Request Google ID Token (Kotlin)',
+          code: `val googleIdOption = GetGoogleIdOption.Builder()
+    .setFilterByAuthorizedAccounts(false)
+    .setServerClientId("YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com")
+    .build()
+
+val request = GetCredentialRequest.Builder()
+    .addCredentialOption(googleIdOption)
+    .build()
+
+val result = credentialManager.getCredential(context, request)
+val googleCred = GoogleIdTokenCredential.createFrom(result.credential.data)
+val idToken = googleCred.idToken
+// POST {"idToken": idToken} to your backend -> ${baseUrl}/${apiKey}/auth/google`,
+        },
+      ],
+    },
+    ios: {
+      title: 'Google Login — iOS Native (Swift)',
+      subtitle: 'Use GoogleSignIn-iOS with GIDServerClientID set to your Web OAuth Client ID.',
+      steps: [
+        {
+          heading: '1. Info.plist Configuration',
+          code: `<key>GIDClientID</key>
+<string>YOUR_IOS_CLIENT_ID.apps.googleusercontent.com</string>
+<key>GIDServerClientID</key>
+<string>YOUR_GOOGLE_WEB_CLIENT_ID.apps.googleusercontent.com</string>
+<key>CFBundleURLTypes</key>
+<array><dict><key>CFBundleURLSchemes</key><array>
+  <string>com.googleusercontent.apps.YOUR_IOS_CLIENT_ID</string>
+</array></dict></array>`,
+        },
+        {
+          heading: '2. Sign In & Send idToken to Your Backend (Swift)',
+          code: `import GoogleSignIn
+
+GIDSignIn.sharedInstance.signIn(withPresenting: viewController) { result, error in
+    guard let idToken = result?.user.idToken?.tokenString else { return }
+    // POST {"idToken": idToken} to your backend -> ${baseUrl}/${apiKey}/auth/google
+}`,
+        },
+      ],
+    },
+  };
+}
+
 export default function SetupGuideModal({ isOpen, onClose, apiKey }) {
+  const [section, setSection] = useState('backend'); // 'backend' | 'google'
   const [selectedLang, setSelectedLang] = useState('node');
+  const [selectedGoogle, setSelectedGoogle] = useState('web-react');
   const [copiedIdx, setCopiedIdx] = useState(null);
 
   useEffect(() => {
@@ -206,8 +425,15 @@ export default function SetupGuideModal({ isOpen, onClose, apiKey }) {
 
   if (!isOpen) return null;
 
-  const guides = buildGuides(apiKey || 'ak_your_app_key');
-  const activeGuide = guides[selectedLang] || guides.node;
+  const backendGuides = buildBackendGuides(apiKey || 'ak_your_app_key');
+  const googleGuides = buildGoogleGuides(apiKey || 'ak_your_app_key');
+
+  const activeTabs = section === 'google' ? GOOGLE_PLATFORMS : BACKEND_LANGUAGES;
+  const activeSelection = section === 'google' ? selectedGoogle : selectedLang;
+  const activeGuide =
+    section === 'google'
+      ? googleGuides[selectedGoogle] || googleGuides['web-react']
+      : backendGuides[selectedLang] || backendGuides.node;
 
   const handleCopy = (text, idx) => {
     navigator.clipboard.writeText(text);
@@ -215,7 +441,7 @@ export default function SetupGuideModal({ isOpen, onClose, apiKey }) {
     setTimeout(() => setCopiedIdx(null), 2000);
   };
 
-  return (
+  const modalContent = (
     <div
       className="fixed inset-0 z-[100] overflow-y-auto bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150"
       onClick={onClose}
@@ -226,52 +452,94 @@ export default function SetupGuideModal({ isOpen, onClose, apiKey }) {
           onClick={(e) => e.stopPropagation()}
         >
           {/* Header */}
-          <div className="flex shrink-0 items-center justify-between border-b border-slate-100 bg-slate-50/80 px-6 py-4">
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/80 px-6 py-4">
             <div className="flex items-center gap-2.5">
               <div className="p-2 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-200">
                 <Terminal className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-base font-bold text-slate-900">Backend Setup Instructions</h2>
+                <h2 className="text-base font-bold text-slate-900">Setup Instructions</h2>
                 <p className="text-[11px] font-medium text-slate-500">
-                  Select your backend stack to view installation, env config, and integration code.
+                  Choose Backend SDKs or Google Login setup for Web &amp; Mobile apps.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 transition-colors cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+
+            <div className="flex items-center gap-2">
+              <div className="flex items-center rounded-xl bg-slate-200/70 p-1">
+                <button
+                  type="button"
+                  onClick={() => { setSection('backend'); setCopiedIdx(null); }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${
+                    section === 'backend' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  <span>Backend SDK</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setSection('google'); setCopiedIdx(null); }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition-all cursor-pointer ${
+                    section === 'google' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Google Login</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
-          {/* Language Selector Tabs */}
+          {/* Language / Platform Selector Tabs */}
           <div className="flex shrink-0 flex-wrap gap-1.5 border-b border-slate-100 bg-white px-6 py-3">
-            {LANGUAGES.map((lang) => (
+            {activeTabs.map((tab) => (
               <button
-                key={lang.id}
+                key={tab.id}
                 type="button"
                 onClick={() => {
-                  setSelectedLang(lang.id);
+                  if (section === 'google') setSelectedGoogle(tab.id);
+                  else setSelectedLang(tab.id);
                   setCopiedIdx(null);
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  selectedLang === lang.id
+                  activeSelection === tab.id
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900'
                 }`}
               >
-                {lang.label}
+                {tab.label}
               </button>
             ))}
           </div>
 
           {/* Body */}
           <div className="flex-1 overflow-y-auto p-6 space-y-5">
+            {/* Security Warning */}
+            <div className="flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+              <ShieldAlert className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
+              <div className="space-y-0.5">
+                <div className="font-bold text-amber-950">Security Notice: Backend-Only &amp; Environment Variables</div>
+                <p className="font-medium leading-relaxed text-amber-800">
+                  AuthServer SDKs and your <code className="font-mono font-bold">API Secret</code> must <strong>only</strong> run on your backend server. Never expose secrets in frontend or mobile apps (React, Angular, Flutter, React Native, Android, iOS) — always load credentials from server <code className="font-mono font-bold">.env</code> / environment variables.
+                </p>
+              </div>
+            </div>
+
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/50 p-3.5">
-              <Code2 className="w-4 h-4 text-indigo-600 mt-0.5 shrink-0" />
+              {section === 'google' ? (
+                <Globe className="w-4 h-4 text-indigo-600 mt-0.5 shrink-0" />
+              ) : (
+                <Code2 className="w-4 h-4 text-indigo-600 mt-0.5 shrink-0" />
+              )}
               <div>
                 <div className="text-sm font-bold text-slate-900">{activeGuide.title}</div>
                 <p className="text-xs text-slate-600 font-medium">{activeGuide.subtitle}</p>
@@ -310,4 +578,6 @@ export default function SetupGuideModal({ isOpen, onClose, apiKey }) {
       </div>
     </div>
   );
+
+  return createPortal(modalContent, document.body);
 }

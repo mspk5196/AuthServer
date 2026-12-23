@@ -2439,6 +2439,8 @@ Always validate email format, password strength, etc. before sending to server.
 
 ## Language-Agnostic REST API & HMAC Signing (Go, Spring Boot, Python, etc.)
 
+> **Security Warning — Backend Only:** All AuthServer SDKs (`@mspkapps/auth-client`, `auth-client-go`, `auth-client-spring-boot-starter`, `mspk-auth-client`, `mspk-auth-proxy`) and your `API Secret` must **only** be used on your backend server. Never put `API Secret` or signing keys in frontend/mobile apps (React, Angular, Flutter, React Native, Android, iOS) — always store secrets in server `.env` / environment variables and proxy client requests through your backend.
+
 If your backend is built with **Go**, **Java / Spring Boot**, **Python**, **.NET**, or **Rust** instead of Node.js, you can call the Auth Server HTTP+JSON API directly or generate a typed client from the OpenAPI 3.1 spec:
 
 - **OpenAPI 3.1 Spec**: `GET /api/v1/openapi.yaml` (or `Docs/openapi.yaml` in the repo)

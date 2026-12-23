@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { api, API_BASE_URL } from '../../../services/api';
 import { tokenService } from '../../../services/tokenService';
+import SetupGuideModal from '../../../components/SetupGuideModal';
 import {
   ArrowLeft,
   Settings as SettingsIcon,
@@ -48,6 +49,7 @@ export default function AppDetails() {
   const [editingUser, setEditingUser] = useState(null);
   const [savingEditUser, setSavingEditUser] = useState(false);
   const [deletingUserId, setDeletingUserId] = useState(null);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
   
   // Email Management State
   const [showEditEmailModal, setShowEditEmailModal] = useState(false);
@@ -556,6 +558,13 @@ export default function AppDetails() {
         </button>
 
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowSetupGuide(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all cursor-pointer"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span>Setup Guide</span>
+          </button>
           <button
             onClick={() => navigate(`/apps/${appId}/settings`)}
             className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition-all cursor-pointer"
@@ -1386,6 +1395,11 @@ export default function AppDetails() {
           </div>
         </div>
       )}
+      <SetupGuideModal
+        isOpen={showSetupGuide}
+        onClose={() => setShowSetupGuide(false)}
+        apiKey={app?.app?.api_key}
+      />
     </div>
   );
 }

@@ -54,6 +54,7 @@ AuthServer is a developer-focused authentication and user management platform. I
 | **CPanel UI** | `Cpanel/CpanelWeb` | React 19 dashboard for managing apps, app groups, MFA policies, users, custom fields, and API credentials. |
 | **Developer Portal UI** | `developerWeb/authServerWeb` | React 19 portal for developer registration/login, 2FA security settings, subscription plans, billing history, and docs. |
 | **SQL Schemas & Migrations** | `Sql/` | Base schemas (`Sql/authdb.sql`, `Sql/schema.sql`) and manual migrations (`Sql/migrations/`). |
+| **Multi-Language SDKs & Proxy** | `sdks/` | Native Go (`sdks/go`), Python (`sdks/python`), Spring Boot (`sdks/spring-boot`), and Docker HMAC sidecar (`sdks/auth-proxy`). |
 | **Operational Scripts** | `scripts/` | Environment loader (`scripts/load-env.sh`) and manual MFA IV migration (`scripts/migrate-mfa-secrets-iv.js`). |
 
 ---
@@ -120,4 +121,7 @@ Both backend services include unit/integration tests using Node's built-in test 
 ```sh
 cd Cpanel/auth-server && npm test
 cd developerWeb/Backend && npm test
+cd sdks/go && go test ./...
+cd sdks/python && python -m unittest discover -s tests
+cd sdks/auth-proxy && npm test
 ```

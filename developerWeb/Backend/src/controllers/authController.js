@@ -8,6 +8,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { isDeveloperMFAEnabled, verifyDeveloperMFA } = require('../utils/mfaHelper');
 require('dotenv').config();
 const { passwordEncryptAES } = require('../utils/decryptAES')
+const { setAuthCookies, clearAuthCookies } = require('../utils/cookies');
 const { sendMail } = require("../utils/mailer.js");
 const {
   buildVerifyAccountEmail,
@@ -203,25 +204,7 @@ const refreshToken = async (req, res) => {
     await pool.query('COMMIT');
 
     // Set cookies
-    const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-    const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
-    const cookieSecure = process.env.COOKIE_SECURE
-      ? process.env.COOKIE_SECURE === 'true'
-      : (process.env.NODE_ENV === 'production');
-
-    const cookieOpts = {
-      httpOnly: true,
-      secure: cookieSecure,
-      sameSite: cookieSecure ? 'none' : 'lax',
-      path: '/',
-    };
-    if (accessMaxAge) cookieOpts.maxAge = accessMaxAge;
-
-    res.cookie('access_token', newAccess, cookieOpts);
-
-    const refreshOpts = { ...cookieOpts };
-    if (refreshMaxAge) refreshOpts.maxAge = refreshMaxAge;
-    res.cookie('refresh_token', newRefresh, refreshOpts);
+    setAuthCookies(res, newAccess, newRefresh);
 
     return res.status(200).json({ success: true, message: 'Token refreshed' });
   } catch (error) {
@@ -244,18 +227,8 @@ const logout = async (req, res) => {
       await pool.query('DELETE FROM refresh_tokens WHERE token = $1', [refreshToken]);
     }
 
-    // Clear cookies
-    const cookieDomain = (() => {
-      try {
-        const h = new URL(process.env.BACKEND_URL || '').hostname;
-        return (h && h !== 'localhost' && h !== '127.0.0.1') ? h : undefined;
-      } catch (e) { return undefined; }
-    })();
-    const cookieSecure = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true' : (process.env.NODE_ENV === 'production');
-    const clearOpts = { httpOnly: true, secure: cookieSecure, sameSite: cookieSecure ? 'none' : 'lax', maxAge: 0, path: '/' };
-    if (cookieDomain) clearOpts.domain = cookieDomain;
-    res.cookie('access_token', '', clearOpts);
-    res.cookie('refresh_token', '', clearOpts);
+    // Clear cookies across host-only and domain-scoped variants
+    clearAuthCookies(res);
 
     return res.status(200).json({ success: true, message: 'Logged out' });
   } catch (error) {
@@ -307,33 +280,8 @@ const exchangeOAuthTokens = async (req, res) => {
     await pool.query('INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())', [userId, refreshToken]);
 
     // Set cookies similar to login
-    const parseExpiryToMs = (str) => {
-      if (!str) return undefined;
-      if (/^\d+$/.test(str)) return parseInt(str, 10) * 1000;
-      const m = str.match(/^(\d+)([smhd])$/);
-      if (!m) return undefined;
-      const n = parseInt(m[1], 10);
-      switch (m[2]) {
-        case 's': return n * 1000;
-        case 'm': return n * 60 * 1000;
-        case 'h': return n * 60 * 60 * 1000;
-        case 'd': return n * 24 * 60 * 60 * 1000;
-        default: return undefined;
-      }
-    };
-
-    const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-    const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
-    const cookieDomain = (() => { try { return new URL(process.env.BACKEND_URL || '').hostname; } catch (e) { return undefined; } })();
-    const cookieSecure = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true' : (process.env.NODE_ENV === 'production');
-    const cookieOpts = { httpOnly: true, secure: cookieSecure, sameSite: cookieSecure ? 'none' : 'lax', path: '/' };
-    if (cookieDomain) cookieOpts.domain = cookieDomain;
-    if (accessMaxAge) cookieOpts.maxAge = accessMaxAge;
-
-    res.cookie('access_token', accessToken, cookieOpts);
-    const refreshOpts = { ...cookieOpts };
-    if (refreshMaxAge) refreshOpts.maxAge = refreshMaxAge;
-    res.cookie('refresh_token', refreshToken, refreshOpts);
+    // Set httpOnly cookies
+    setAuthCookies(res, accessToken, refreshToken);
 
     return res.status(200).json({ success: true, message: 'Session established', data: { user: devRes.rows[0] } });
   } catch (error) {
@@ -567,36 +515,7 @@ const developerLogin = async (req, res) => {
     );
 
     // Set httpOnly cookies for access and refresh tokens
-    const parseExpiryToMs = (str) => {
-      if (!str) return undefined;
-      if (/^\d+$/.test(str)) return parseInt(str, 10) * 1000;
-      const m = str.match(/^(\d+)([smhd])$/);
-      if (!m) return undefined;
-      const n = parseInt(m[1], 10);
-      switch (m[2]) {
-        case 's': return n * 1000;
-        case 'm': return n * 60 * 1000;
-        case 'h': return n * 60 * 60 * 1000;
-        case 'd': return n * 24 * 60 * 60 * 1000;
-        default: return undefined;
-      }
-    };
-
-    const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-    const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
-
-    const cookieOpts = {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-    };
-
-    if (accessMaxAge) cookieOpts.maxAge = accessMaxAge;
-    res.cookie('access_token', accessToken, cookieOpts);
-
-    const refreshOpts = { ...cookieOpts };
-    if (refreshMaxAge) refreshOpts.maxAge = refreshMaxAge;
-    res.cookie('refresh_token', refreshToken, refreshOpts);
+    setAuthCookies(res, accessToken, refreshToken);
 
     loginSuccess.inc({app: "dev-web"});
     // Return user payload only; tokens are stored in httpOnly cookies

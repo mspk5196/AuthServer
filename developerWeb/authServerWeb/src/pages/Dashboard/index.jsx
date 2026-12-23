@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../utils/api';
+import SetupGuideModal from '../../components/SetupGuideModal';
 import PlanSelection from '../../components/PlanSelection';
 import StatCard from '../../components/UI/StatCard';
 import Card from '../../components/UI/Card';
@@ -24,6 +25,7 @@ const Dashboard = () => {
   const { developer, checkAuth } = useAuth();
   const [openingCpanel, setOpeningCpanel] = useState(false);
   const [cpanelError, setCpanelError] = useState('');
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [loadingPlan, setLoadingPlan] = useState(true);
   const [hasPlan, setHasPlan] = useState(false);
   const [currentPlan, setCurrentPlan] = useState(null);
@@ -126,7 +128,15 @@ const Dashboard = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-3 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowSetupGuide(true)}
+              className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-bold text-slate-700 hover:bg-slate-50 transition-all cursor-pointer shadow-xs"
+            >
+              <Code2 className="h-4 w-4 text-indigo-600" />
+              Setup Guide
+            </button>
             <button
               onClick={handleOpenCpanel}
               disabled={openingCpanel}
@@ -325,6 +335,7 @@ const Dashboard = () => {
           </Card>
         </div>
       </div>
+      <SetupGuideModal isOpen={showSetupGuide} onClose={() => setShowSetupGuide(false)} />
     </div>
   );
 };

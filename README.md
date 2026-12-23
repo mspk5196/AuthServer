@@ -54,13 +54,16 @@ AuthServer is a developer-focused authentication and user management platform. I
 | **CPanel UI** | `Cpanel/CpanelWeb` | React 19 dashboard for managing apps, app groups, MFA policies, users, custom fields, and API credentials. |
 | **Developer Portal UI** | `developerWeb/authServerWeb` | React 19 portal for developer registration/login, 2FA security settings, subscription plans, billing history, and docs. |
 | **SQL Schemas & Migrations** | `Sql/` | Base schemas (`Sql/authdb.sql`, `Sql/schema.sql`) and manual migrations (`Sql/migrations/`). |
+| **Multi-Language SDKs & Proxy** | `sdks/` | Native Go (`sdks/go`), Python (`sdks/python`), Spring Boot (`sdks/spring-boot`), and Docker HMAC sidecar (`sdks/auth-proxy`). |
 | **Operational Scripts** | `scripts/` | Environment loader (`scripts/load-env.sh`) and manual MFA IV migration (`scripts/migrate-mfa-secrets-iv.js`). |
 
 ---
 
 ## 🛡️ Multi-Factor Authentication (MFA) Integration
 
-Integrate 2FA into any app via `@mspkapps/auth-client`:
+> **Security Warning (Backend-Only):** All AuthServer SDKs (`@mspkapps/auth-client`, `auth-client-go`, `auth-client-spring-boot-starter`, `mspk-auth-client`, `mspk-auth-proxy`) and `API Secret` credentials must **only** be used in your backend server. Never expose secrets in frontend or mobile client code — always store them in server `.env` / environment variables.
+
+Integrate 2FA into any app backend via `@mspkapps/auth-client`:
 
 ```javascript
 import authclient from '@mspkapps/auth-client';
@@ -85,7 +88,7 @@ if (resp.mfa_required) {
 }
 ```
 
-See [Docs/MFA_FOR_DEVS.md](Docs/MFA_FOR_DEVS.md), [Docs/DEVELOPER_MFA.md](Docs/DEVELOPER_MFA.md), and [Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md](Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md) for detailed guides.
+See [Docs/MFA_FOR_DEVS.md](Docs/MFA_FOR_DEVS.md), [Docs/DEVELOPER_MFA.md](Docs/DEVELOPER_MFA.md), [Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md](Docs/PASSWORD_ENCRYPTION_MIGRATION_PLAN.md), and [Docs/openapi.yaml](Docs/openapi.yaml) (`GET /api/v1/openapi.yaml`) for non-Node REST/HMAC integration (Go, Spring Boot, Python, etc.).
 
 ---
 
@@ -120,4 +123,7 @@ Both backend services include unit/integration tests using Node's built-in test 
 ```sh
 cd Cpanel/auth-server && npm test
 cd developerWeb/Backend && npm test
+cd sdks/go && go test ./...
+cd sdks/python && python -m unittest discover -s tests
+cd sdks/auth-proxy && npm test
 ```

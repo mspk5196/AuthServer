@@ -1,6 +1,20 @@
 const express = require('express');
+const fs = require('fs');
+const path = require('path');
 const router = express.Router();
-const  publicApis  = require('../controllers/publicApiController');
+const publicApis = require('../controllers/publicApiController');
+
+// Language-agnostic OpenAPI 3.1 specification (public, no API key required)
+router.get('/openapi.yaml', (_req, res) => {
+  const packagedSpec = path.resolve(__dirname, '../../docs/openapi.yaml');
+  const rootSpec = path.resolve(__dirname, '../../../../Docs/openapi.yaml');
+  const specPath = fs.existsSync(packagedSpec) ? packagedSpec : rootSpec;
+  if (!fs.existsSync(specPath)) {
+    return res.status(404).json({ success: false, message: 'OpenAPI spec not found' });
+  }
+  res.setHeader('Content-Type', 'application/yaml; charset=utf-8');
+  return res.sendFile(specPath);
+});
 
 // Public routes (no API key required)
 router.get('/auth/verify-email', publicApis.verifyEmail);

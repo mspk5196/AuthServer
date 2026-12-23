@@ -1,0 +1,412 @@
+openapi: 3.1.0
+info:
+  title: MSPK Auth Server Public API
+  version: 1.0.0
+  description: |
+    Language-agnostic HTTP+JSON authentication, MFA, user management, and email API.
+    Compatible with Go, Java/Spring Boot, Python, .NET, Rust, Node.js, and `@mspkapps/auth-client`.
+
+    ## App Authentication (HMAC-SHA256)
+    Include these headers on every `/{apiKey}/*` request:
+    - `X-API-Key`: Your app's `ak_...` key
+    - `X-Timestamp`: Current Unix timestamp in seconds (`±300s` window)
+    - `X-Signature`: Lowercase hex `HMAC_SHA256(apiSecret, "{METHOD}:{PATHNAME}:{TIMESTAMP}:{SHA256(rawBody)}")`
+      where `PATHNAME` is `/api/v1/{apiKey}/...` (without query string) and `SHA256(rawBody)` is the lowercase hex SHA-256 of the exact raw UTF-8 request body bytes (or `SHA256("")` for empty bodies).
+servers:
+  - url: https://cpanel-backend.mspkapps.in/api/v1
+    description: Production
+  - url: http://localhost:5002/api/v1
+    description: Local Development
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    TimestampHeader:
+      type: apiKey
+      in: header
+      name: X-Timestamp
+    SignatureHeader:
+      type: apiKey
+      in: header
+      name: X-Signature
+    UserBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 6 }
+        name: { type: string }
+        username: { type: string }
+        extra: { type: object, additionalProperties: true }
+    MfaVerifyRequest:
+      type: object
+      required: [mfa_token, code]
+      properties:
+        mfa_token: { type: string }
+        code: { type: string, description: "6-digit TOTP or backup recovery code" }
+    TokenPairResponse:
+      type: object
+      properties:
+        success: { type: boolean }
+        mfa_required: { type: boolean }
+        mfa_setup_required: { type: boolean }
+        mfa_token: { type: string }
+        data:
+          type: object
+          properties:
+            access_token: { type: string }
+            refresh_token: { type: string }
+            user: { type: object, additionalProperties: true }
+    ErrorResponse:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error: { type: string }
+        message: { type: string }
+security:
+  - ApiKeyHeader: []
+    TimestampHeader: []
+    SignatureHeader: []
+parameters:
+  apiKey:
+    name: apiKey
+    in: path
+    required: true
+    schema: { type: string }
+paths:
+  /{apiKey}/auth/register:
+    post:
+      summary: Register a new end-user
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201": { description: User registered }
+        "409": { description: Email or username already exists }
+  /{apiKey}/auth/login:
+    post:
+      summary: Login with email/username and password
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Authenticated, MFA challenge, or mandatory MFA onboarding required
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPairResponse" }
+        "401": { description: Invalid credentials }
+  /{apiKey}/auth/google:
+    post:
+      summary: Authenticate or register with Google ID token
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idToken]
+              properties:
+                idToken: { type: string }
+      responses:
+        "200":
+          description: Authenticated or MFA required
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenPairResponse" }
+  /{apiKey}/auth/mfa/verify:
+    post:
+      summary: Verify TOTP or backup code during MFA login challenge
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaVerifyRequest" }
+      responses:
+        "200": { description: MFA verified, session tokens issued }
+        "401": { description: Invalid code or expired MFA token }
+  /{apiKey}/auth/mfa/setup-onboarding:
+    post:
+      summary: Start mandatory MFA onboarding using mfa_token
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mfa_token]
+              properties:
+                mfa_token: { type: string }
+      responses:
+        "200": { description: Returns secret, qr_code data URL, and otpauth_url }
+  /{apiKey}/auth/mfa/confirm-onboarding:
+    post:
+      summary: Confirm mandatory MFA onboarding with TOTP code
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaVerifyRequest" }
+      responses:
+        "200": { description: MFA enabled, backup codes & session tokens returned }
+  /{apiKey}/auth/verify-token:
+    post:
+      summary: Verify a user JWT access token
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200": { description: Token valid, returns user and token claims }
+        "401": { description: Invalid or expired token }
+  /{apiKey}/auth/refresh-token:
+    post:
+      summary: Exchange a refresh token for a new token pair
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        "200": { description: New access_token and refresh_token }
+  /{apiKey}/auth/request-password-reset:
+    post:
+      summary: Send password reset email to user
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200": { description: Reset email queued if user exists }
+  /{apiKey}/auth/request-change-password-link:
+    post:
+      summary: Send change-password verification link to user
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200": { description: Link queued if user exists }
+  /{apiKey}/auth/resend-verification:
+    post:
+      summary: Resend email verification link
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200": { description: Verification email queued }
+  /{apiKey}/auth/delete-account:
+    post:
+      summary: Request account deletion verification email
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      responses:
+        "200": { description: Deletion verification email sent }
+  /{apiKey}/user/profile:
+    get:
+      summary: Get authenticated user profile
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      responses:
+        "200": { description: User profile }
+    patch:
+      summary: Update authenticated user profile
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Profile updated or verification email sent }
+  /{apiKey}/user/mfa/status:
+    get:
+      summary: Get user MFA status
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      responses:
+        "200": { description: MFA status and policy }
+  /{apiKey}/user/mfa/setup:
+    post:
+      summary: Start user MFA setup (authenticated)
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      responses:
+        "200": { description: QR code and Base32 secret }
+  /{apiKey}/user/mfa/confirm:
+    post:
+      summary: Confirm user MFA setup with 6-digit TOTP code
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: MFA enabled and backup codes returned }
+  /{apiKey}/user/mfa/backup-codes/regenerate:
+    post:
+      summary: Regenerate MFA backup recovery codes
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: New backup codes returned }
+  /{apiKey}/user/mfa/disable:
+    post:
+      summary: Disable user MFA (if app policy allows)
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      security:
+        - ApiKeyHeader: []
+          TimestampHeader: []
+          SignatureHeader: []
+          UserBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        "200": { description: MFA disabled }
+  /{apiKey}/users:
+    get:
+      summary: List app users
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      responses:
+        "200": { description: Paginated app users }
+  /{apiKey}/users/{userId}:
+    get:
+      summary: Get app user by ID
+      parameters:
+        - { $ref: "#/components/parameters/apiKey" }
+        - { name: userId, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: User record }
+    patch:
+      summary: Update app user by ID
+      parameters:
+        - { $ref: "#/components/parameters/apiKey" }
+        - { name: userId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Updated user record }
+  /{apiKey}/mail/send:
+    post:
+      summary: Send transactional email on behalf of the app
+      parameters: [{ $ref: "#/components/parameters/apiKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, subject, html]
+              properties:
+                to: { type: string }
+                subject: { type: string }
+                html: { type: string }
+      responses:
+        "200": { description: Email queued }

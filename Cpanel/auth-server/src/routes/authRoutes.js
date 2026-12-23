@@ -22,6 +22,7 @@ router.get('/sso', (req, res) => {
 
 // Authenticated route to get current developer info from cpanel token
 router.get('/me', authenticateToken, ssoController.me);
+router.post('/logout', ssoController.logout);
 
 
 module.exports = router;

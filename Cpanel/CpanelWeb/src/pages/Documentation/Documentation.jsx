@@ -12,11 +12,13 @@ import {
   Sparkles
 } from 'lucide-react';
 import docsContent from './docs.md?raw';
+import SetupGuideModal from '../../components/SetupGuideModal';
 
 const Documentation = () => {
   const [sections, setSections] = useState([]);
   const [activeSection, setActiveSection] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
 
   useEffect(() => {
     if (docsContent) {
@@ -305,18 +307,30 @@ const Documentation = () => {
             </p>
           </div>
 
-          <div className="relative w-full md:w-80">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Search documentation topics..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-9 pr-4 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-hidden transition-all shadow-2xs text-slate-900 placeholder:text-slate-400"
-            />
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full md:w-auto">
+            <button
+              type="button"
+              onClick={() => setShowSetupGuide(true)}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-xs transition-all cursor-pointer shrink-0"
+            >
+              <Terminal className="w-4 h-4" />
+              <span>Setup Instructions</span>
+            </button>
+            <div className="relative w-full md:w-72">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search documentation topics..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="w-full pl-9 pr-4 py-2 text-xs sm:text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-hidden transition-all shadow-2xs text-slate-900 placeholder:text-slate-400"
+              />
+            </div>
           </div>
         </div>
       </div>
+
+      <SetupGuideModal isOpen={showSetupGuide} onClose={() => setShowSetupGuide(false)} />
 
       {/* Main Layout Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-8 items-start">

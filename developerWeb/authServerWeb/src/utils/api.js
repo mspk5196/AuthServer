@@ -1,7 +1,6 @@
 /**
- * Enhanced API utility with JWT token support
+ * Enhanced API utility with cookie-based JWT auth and automatic token refresh
  */
-
 
 // Base URL that includes the /api/vN prefix (e.g. https://host/api/v1)
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL;
@@ -13,113 +12,137 @@ class ApiError extends Error {
     super(message);
     this.status = status;
     this.data = data;
-    this.error = data?.error; // Extract error code for easier access
+    this.error = data?.error;
     this.name = 'ApiError';
   }
 }
 
-const handleResponse = async (response, options = {}) => {
+let refreshPromise = null;
+
+async function attemptTokenRefresh() {
+  if (!refreshPromise) {
+    refreshPromise = fetch(`${API_BASE_URL}/developer/refresh-token`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+    })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
+
+const SKIP_REFRESH_ENDPOINTS = new Set([
+  '/developer/login',
+  '/developer/register',
+  '/developer/logout',
+  '/developer/refresh-token',
+]);
+
+const getHeaders = (customHeaders = {}) => ({
+  'Content-Type': 'application/json',
+  ...customHeaders,
+});
+
+const requestWithRefresh = async (endpoint, fetchInit, options = {}) => {
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, fetchInit);
   const contentType = response.headers.get('content-type');
   const isJson = contentType && contentType.includes('application/json');
   const data = isJson ? await response.json() : await response.text();
 
-  if (!response.ok) {
-    // Handle unauthorized - clear tokens
-    // But don't clear tokens for email not verified or account blocked errors
-    if (response.status === 401 && data.error !== 'EMAIL_NOT_VERIFIED') {
-      // Redirect behavior is optional; callers can opt-out by passing
-      // `redirectOn401: false` in options. Default is true for legacy behavior.
-      const shouldRedirect = options.redirectOn401 !== false;
-      if (shouldRedirect && window.location.pathname !== '/login') {
-        window.location.href = '/login';
-      }
-    }
-
-    throw new ApiError(
-      data.message || data.error || 'Request failed',
-      response.status,
-      data
-    );
+  if (response.ok) {
+    return data;
   }
 
-  return data;
-};
+  const isAuthExpired =
+    (response.status === 401 && data?.error !== 'EMAIL_NOT_VERIFIED') ||
+    (response.status === 403 && data?.error === 'INVALID_TOKEN');
 
-const getHeaders = (customHeaders = {}) => {
-  // Do NOT attach Authorization headers from frontend-stored tokens.
-  // Backend should authenticate requests using httpOnly cookies when
-  // applicable. Only include provided custom headers and Content-Type.
-  return {
-    'Content-Type': 'application/json',
-    ...customHeaders,
-  };
+  if (isAuthExpired && !options._retried && !SKIP_REFRESH_ENDPOINTS.has(endpoint)) {
+    const refreshed = await attemptTokenRefresh();
+    if (refreshed) {
+      return requestWithRefresh(endpoint, fetchInit, { ...options, _retried: true });
+    }
+  }
+
+  if (response.status === 401 && data?.error !== 'EMAIL_NOT_VERIFIED') {
+    const shouldRedirect = options.redirectOn401 !== false;
+    if (shouldRedirect && window.location.pathname !== '/login') {
+      window.location.href = '/login';
+    }
+  }
+
+  throw new ApiError(
+    data?.message || data?.error || 'Request failed',
+    response.status,
+    data
+  );
 };
 
 export const api = {
-  get: async (endpoint, options = {}) => {
-    // console.log('API GET Request:', {
-    //   url: `${API_BASE_URL}${endpoint}`,
-    //   headers: getHeaders(options.headers)
-    // });
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: 'GET',
-      credentials: 'include',
-      headers: getHeaders(options.headers),
-      ...options,
-    });
-    return handleResponse(response, options);
-  },
+  get: async (endpoint, options = {}) =>
+    requestWithRefresh(
+      endpoint,
+      {
+        method: 'GET',
+        credentials: 'include',
+        headers: getHeaders(options.headers),
+        ...options,
+      },
+      options
+    ),
 
-  post: async (endpoint, body, options = {}) => {
-    // console.log('API POST Request:', {
-    //   url: `${API_BASE_URL}${endpoint}`,
-    //   headers: getHeaders(options.headers)
-    // });
-    
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: getHeaders(options.headers),
-      body: JSON.stringify(body),
-      ...options,
-    });
-    return handleResponse(response, options);
-  },
+  post: async (endpoint, body, options = {}) =>
+    requestWithRefresh(
+      endpoint,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: getHeaders(options.headers),
+        body: JSON.stringify(body),
+        ...options,
+      },
+      options
+    ),
 
-  put: async (endpoint, body, options = {}) => {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: 'PUT',
-      credentials: 'include',
-      headers: getHeaders(options.headers),
-      body: JSON.stringify(body),
-      ...options,
-    });
-    return handleResponse(response, options);
-  },
+  put: async (endpoint, body, options = {}) =>
+    requestWithRefresh(
+      endpoint,
+      {
+        method: 'PUT',
+        credentials: 'include',
+        headers: getHeaders(options.headers),
+        body: JSON.stringify(body),
+        ...options,
+      },
+      options
+    ),
 
-  patch: async (endpoint, body, options = {}) => {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: getHeaders(options.headers),
-      body: JSON.stringify(body),
-      ...options,
-    });
-    return handleResponse(response, options);
-  },
+  patch: async (endpoint, body, options = {}) =>
+    requestWithRefresh(
+      endpoint,
+      {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: getHeaders(options.headers),
+        body: JSON.stringify(body),
+        ...options,
+      },
+      options
+    ),
 
-  delete: async (endpoint, options = {}) => {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: 'DELETE',
-      credentials: 'include',
-      headers: getHeaders(options.headers),
-      ...options,
-    });
-    return handleResponse(response, options);
-  },
+  delete: async (endpoint, options = {}) =>
+    requestWithRefresh(
+      endpoint,
+      {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: getHeaders(options.headers),
+        ...options,
+      },
+      options
+    ),
 };
-
-export { ApiError };
-
-// Default export for backward compatibility with older imports
-export default api;

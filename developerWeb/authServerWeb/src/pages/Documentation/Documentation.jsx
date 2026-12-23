@@ -12,11 +12,13 @@ import {
   Sparkles
 } from 'lucide-react';
 import docsContent from './docs.md?raw';
+import SetupGuideModal from '../../components/SetupGuideModal';
 
 const Documentation = () => {
   const [sections, setSections] = useState([]);
   const [activeSection, setActiveSection] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
 
   useEffect(() => {
     if (docsContent) {
@@ -296,10 +298,23 @@ const Documentation = () => {
       {/* Sidebar Navigation */}
       <aside className="lg:w-72 flex-shrink-0">
         <div className="sticky top-24 bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 px-2 text-slate-900 font-bold text-base">
-            <BookOpen className="w-5 h-5 text-indigo-600" />
-            <span>Table of Contents</span>
+          <div className="flex items-center justify-between gap-2 px-2">
+            <div className="flex items-center gap-2 text-slate-900 font-bold text-base">
+              <BookOpen className="w-5 h-5 text-indigo-600" />
+              <span>Table of Contents</span>
+            </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowSetupGuide(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 px-3 py-2 text-xs font-bold text-white shadow-xs transition-all cursor-pointer"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span>Setup Instructions</span>
+          </button>
+
+          <SetupGuideModal isOpen={showSetupGuide} onClose={() => setShowSetupGuide(false)} />
 
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />

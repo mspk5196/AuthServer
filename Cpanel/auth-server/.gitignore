@@ -1,3 +1,10 @@
 node_modules/
 *.env
+*.env.local
+.env*
+!.env.example
 migrations/
+logs/
+*.log
+.DS_Store
+Thumbs.db

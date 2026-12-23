@@ -1678,18 +1678,19 @@ const resetPasswordPage = async (req, res) => {
               // JS-enabled path: post without query and include token in body
               const response = await fetch(window.location.pathname, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Accept': 'application/json'
+                },
                 body: JSON.stringify({ token, new_password: password })
               });
 
               const data = await response.json();
 
               if (data.success) {
-                showMessage(data.message, 'success');
+                showMessage(data.message || 'Password reset successfully. You can now login with your new password.', 'success');
                 form.reset();
-                setTimeout(() => {
-                  window.location.href = 'about:blank';
-                }, 2000);
+                form.style.display = 'none';
               } else {
                 showMessage(data.message || 'Failed to reset password', 'error');
                 submitBtn.disabled = false;
@@ -1731,6 +1732,40 @@ const resetPasswordPage = async (req, res) => {
  * Complete password reset (POST)
  */
 const completePasswordReset = async (req, res) => {
+  const wantsJson =
+    Boolean(typeof req.is === 'function' && req.is('application/json')) ||
+    Boolean(req.headers && typeof req.headers.accept === 'string' && req.headers.accept.includes('application/json'));
+
+  const sendResetResponse = (statusCode, payload) => {
+    if (wantsJson) {
+      return res.status(statusCode).json(payload);
+    }
+    const isOk = payload.success === true;
+    const title = isOk ? 'Password Reset Successful' : 'Password Reset Failed';
+    const headingColor = isOk ? '#15803d' : '#dc3545';
+    return res.status(statusCode).send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>${title}</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 500px; margin: 60px auto; padding: 24px; text-align: center; color: #1f2937; }
+          .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 32px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
+          h2 { color: ${headingColor}; margin-bottom: 12px; }
+          p { color: #4b5563; line-height: 1.5; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h2>${title}</h2>
+          <p>${payload.message || 'An error occurred.'}</p>
+        </div>
+      </body>
+      </html>
+    `);
+  };
+
   try {
 
     const token = req.query.token || (req.body && req.body.token);
@@ -1745,7 +1780,7 @@ const completePasswordReset = async (req, res) => {
     }
 
     if (!token) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Reset token is required'
@@ -1753,7 +1788,7 @@ const completePasswordReset = async (req, res) => {
     }
 
     if (!new_password || new_password.length < 6) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Password must be at least 6 characters'
@@ -1763,7 +1798,7 @@ const completePasswordReset = async (req, res) => {
     // Trim whitespace that may come from form submission
     const trimmedPassword = typeof new_password === 'string' ? new_password.trim() : '';
     if (trimmedPassword.length < 6) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Password must be at least 6 characters'
@@ -1780,7 +1815,7 @@ const completePasswordReset = async (req, res) => {
     `, [token]);
 
     if (result.rows.length === 0) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Invalid token',
         message: 'Reset token is invalid or expired'
@@ -1833,14 +1868,14 @@ const completePasswordReset = async (req, res) => {
       metadata: { appId: resetRecord.app_id, appName: resetRecord.app_name, event: 'reset_password_completed' }
     }).catch(err => console.error('Send verification email error:', err));
 
-    res.json({
+    return sendResetResponse(200, {
       success: true,
       message: 'Password reset successfully. You can now login with your new password.'
     });
 
   } catch (error) {
     console.error('Complete password reset error:', error);
-    res.status(500).json({
+    return sendResetResponse(500, {
       success: false,
       error: 'Reset failed',
       message: 'Failed to reset password. Please try again.'
@@ -1928,7 +1963,7 @@ const deleteAccount = async (req, res) => {
 const verifyDeleteEmail = async (req, res) => {
   try {
     const { token } = req.query;
-    const { password } = req.body;
+    const { password } = req.body || {};
 
     if (!token) {
       return res.status(400).send(`

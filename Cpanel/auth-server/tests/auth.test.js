@@ -368,6 +368,8 @@ describe('CPanel Auth Server — Login, Password Reset & MFA Controllers', () =>
       {
         query: { token: insertedResetToken },
         body: { new_password: 'NewSecurePassword123' },
+        headers: { accept: 'application/json' },
+        is: () => true,
       },
       completeRes
     );
@@ -614,5 +616,68 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     );
 
     assert.equal(nextCalled, true);
+  });
+
+  it('resetPasswordPage and completePasswordReset handle both JSON fetch and native HTML form POST', async () => {
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM password_resets pr') && sql.includes('SELECT u.email')) {
+        return { rows: [{ email: 'user@example.com', name: 'Test User', app_name: 'DemoApp' }] };
+      }
+      if (sql.includes('FROM password_resets pr')) {
+        return {
+          rows: [{
+            id: 'pr-1',
+            user_id: 'user-1',
+            password_hash: 'old-hash',
+            email: 'user@example.com',
+            app_id: 'app-1',
+            app_name: 'DemoApp',
+            support_email: 'support@example.com',
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const pageRes = createMockRes();
+    await publicApi.resetPasswordPage({ query: { token: 'tok-123' } }, pageRes);
+    assert.equal(pageRes.statusCode, 200);
+    assert.ok(pageRes.body.includes('Reset Your Password'));
+    assert.ok(!pageRes.body.includes('about:blank'));
+
+    // Native HTML form POST (no Accept: application/json) should return HTML page
+    const formPostRes = createMockRes();
+    await publicApi.completePasswordReset(
+      {
+        query: { token: 'tok-123' },
+        body: { password: 'NewPassword123!' },
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        is: () => false,
+      },
+      formPostRes
+    );
+    assert.equal(formPostRes.statusCode, 200);
+    assert.equal(typeof formPostRes.body, 'string');
+    assert.ok(formPostRes.body.includes('Password Reset Successful'));
+  });
+
+  it('verifyDeleteEmail handles GET with undefined req.body (Express 5)', async () => {
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM user_email_verifications')) {
+        return { rows: [{ id: 'v-1', user_id: 'u-1', app_id: 'app-1' }] };
+      }
+      if (sql.includes('FROM dev_apps')) {
+        return { rows: [{ app_name: 'DemoApp', support_email: 'support@example.com' }] };
+      }
+      if (sql.includes('FROM users')) {
+        return { rows: [{ id: 'u-1', name: 'Test User', email: 'u@example.com', google_linked: false, password_hash: 'hash' }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.verifyDeleteEmail({ method: 'GET', query: { token: 'del-tok-1' }, body: undefined }, res);
+    assert.equal(res.statusCode, 200);
+    assert.ok(res.body.includes('Confirm Account Deletion'));
   });
 });

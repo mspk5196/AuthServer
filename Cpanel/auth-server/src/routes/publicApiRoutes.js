@@ -21,6 +21,7 @@ router.get('/auth/verify-email', publicApis.verifyEmail);
 router.get('/auth/reset-password', publicApis.resetPasswordPage);
 router.post('/auth/reset-password', publicApis.completePasswordReset);
 router.get('/auth/verify-delete-email', publicApis.verifyDeleteEmail);
+router.post('/auth/verify-delete-email', publicApis.verifyDeleteEmail);
 // Confirm pending profile updates (token in query)
 router.get('/user/confirm-update', publicApis.confirmUserUpdate);
 // Public GET + POST: user enters password directly on backend-served page

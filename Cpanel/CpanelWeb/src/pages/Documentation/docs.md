@@ -2442,6 +2442,7 @@ Always validate email format, password strength, etc. before sending to server.
 If your backend is built with **Go**, **Java / Spring Boot**, **Python**, **.NET**, or **Rust** instead of Node.js, you can call the Auth Server HTTP+JSON API directly or generate a typed client from the OpenAPI 3.1 spec:
 
 - **OpenAPI 3.1 Spec**: `GET /api/v1/openapi.yaml` (or `Docs/openapi.yaml` in the repo)
+- **Native SDK Starters**: `sdks/go` (`auth-client-go`), `sdks/python` (`mspk-auth-client`), `sdks/spring-boot` (`auth-client-spring-boot-starter`), and `sdks/auth-proxy` (`mspk-auth-proxy` Docker sidecar)
 - **Codegen tools**: `oapi-codegen` (Go), `openapi-generator` (Spring Boot / Java / Python / C#)
 
 ### HMAC-SHA256 Request Signing
@@ -2524,6 +2525,34 @@ public class AuthServerSigner {
         return HexFormat.of().formatHex(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
     }
 }
+```
+
+### Python Example (`hmac` + `hashlib`)
+
+```python
+import hashlib, hmac, json, time, urllib.request
+
+def signed_post(base_url: str, api_key: str, api_secret: str, endpoint: str, payload: dict):
+    pathname = f"/api/v1/{api_key}{endpoint}"
+    raw_body = json.dumps(payload).encode("utf-8")
+    timestamp = str(int(time.time()))
+    body_hash = hashlib.sha256(raw_body).hexdigest()
+    msg = f"POST:{pathname}:{timestamp}:{body_hash}".encode("utf-8")
+    signature = hmac.new(api_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+    req = urllib.request.Request(
+        f"{base_url}{pathname}",
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-API-Key": api_key,
+            "X-Timestamp": timestamp,
+            "X-Signature": signature,
+        },
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 ```
 
 ---

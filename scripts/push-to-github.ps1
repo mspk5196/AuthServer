@@ -1,4 +1,5 @@
-$env:VERSION='v1.6.7'
+$ErrorActionPreference = "Stop"
+$env:VERSION = "v1.6.7"
 
 # 1. Stage and commit the group sync changes on development
 git add .
@@ -11,5 +12,5 @@ git push origin-aws development
 # 3. Merge into test and push to origin
 git checkout test
 git merge development
-git tag ${VERSION}
-git push origin test ${VERSION}
+git tag $env:VERSION
+git push origin test $env:VERSION

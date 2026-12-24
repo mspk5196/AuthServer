@@ -25,6 +25,117 @@ const {
 const { log, error } = require('console');
 
 /**
+ * Propagate enabled common group fields (email, username, name, password_hash, extra)
+ * to sibling app user rows in the same app_groups group.
+ */
+async function syncGroupUserFields({ groupId, userId, previousEmail, updates }) {
+  if (!groupId || !updates || Object.keys(updates).length === 0) return;
+
+  const groupRes = await pool.query(
+    `SELECT id,
+            COALESCE(use_common_email, false) AS use_common_email,
+            COALESCE(use_common_username, false) AS use_common_username,
+            COALESCE(use_common_name, false) AS use_common_name,
+            COALESCE(use_common_password, false) AS use_common_password,
+            COALESCE(use_common_extra_fields_data, false) AS use_common_extra_fields_data
+     FROM app_groups
+     WHERE id = $1`,
+    [groupId]
+  );
+
+  if (groupRes.rows.length === 0) return;
+  const group = groupRes.rows[0];
+
+  const setClauses = [];
+  const params = [];
+  let idx = 1;
+
+  if (updates.email !== undefined && group.use_common_email) {
+    setClauses.push(`email = $${idx++}`);
+    params.push(String(updates.email).trim().toLowerCase());
+  }
+  if (updates.username !== undefined && group.use_common_username) {
+    setClauses.push(`username = $${idx++}`);
+    params.push(updates.username);
+  }
+  if (updates.name !== undefined && group.use_common_name) {
+    setClauses.push(`name = $${idx++}`);
+    params.push(updates.name);
+  }
+  if (updates.password_hash !== undefined && group.use_common_password) {
+    setClauses.push(`password_hash = $${idx++}`);
+    params.push(updates.password_hash);
+  }
+  if (updates.extra !== undefined && group.use_common_extra_fields_data) {
+    setClauses.push(`extra = COALESCE(extra, '{}'::jsonb) || $${idx++}::jsonb`);
+    params.push(JSON.stringify(updates.extra));
+  }
+
+  if (setClauses.length === 0) return;
+
+  let matchEmail = previousEmail ? String(previousEmail).trim().toLowerCase() : null;
+  if (!matchEmail && userId) {
+    const uRes = await pool.query('SELECT email FROM users WHERE id = $1', [userId]);
+    if (uRes.rows.length > 0) matchEmail = String(uRes.rows[0].email).trim().toLowerCase();
+  }
+  if (!matchEmail) return;
+
+  params.push(groupId);
+  const groupParamIdx = idx++;
+  params.push(matchEmail);
+  const emailParamIdx = idx++;
+
+  if (userId) {
+    params.push(userId);
+    const userParamIdx = idx++;
+    await pool.query(
+      `UPDATE users u
+       SET ${setClauses.join(', ')}, updated_at = NOW()
+       FROM dev_apps da
+       WHERE u.app_id = da.id
+         AND da.group_id = $${groupParamIdx}
+         AND LOWER(u.email) = $${emailParamIdx}
+         AND u.id <> $${userParamIdx}`,
+      params
+    );
+  } else {
+    await pool.query(
+      `UPDATE users u
+       SET ${setClauses.join(', ')}, updated_at = NOW()
+       FROM dev_apps da
+       WHERE u.app_id = da.id
+         AND da.group_id = $${groupParamIdx}
+         AND LOWER(u.email) = $${emailParamIdx}`,
+      params
+    );
+  }
+
+  // Keep group_user_logins common_* cache in sync if rows exist
+  const gulClauses = [];
+  const gulParams = [];
+  let gIdx = 1;
+  if (updates.username !== undefined && group.use_common_username) {
+    gulClauses.push(`common_username = $${gIdx++}`);
+    gulParams.push(updates.username);
+  }
+  if (updates.name !== undefined && group.use_common_name) {
+    gulClauses.push(`common_name = $${gIdx++}`);
+    gulParams.push(updates.name);
+  }
+  if (updates.password_hash !== undefined && group.use_common_password) {
+    gulClauses.push(`common_password_hash = $${gIdx++}`);
+    gulParams.push(updates.password_hash);
+  }
+  if (gulClauses.length > 0 && userId) {
+    gulParams.push(groupId, userId);
+    await pool.query(
+      `UPDATE group_user_logins SET ${gulClauses.join(', ')} WHERE group_id = $${gIdx++} AND user_id = $${gIdx}`,
+      gulParams
+    );
+  }
+}
+
+/**
  * Middleware to verify developer credentials (dev_id)
  * Used for developer-level APIs (fetching groups, apps, users)
  */
@@ -1847,6 +1958,13 @@ const completePasswordReset = async (req, res) => {
       [hashedPassword, resetRecord.user_id]
     );
 
+    await syncGroupUserFields({
+      groupId: resetRecord.group_id,
+      userId: resetRecord.user_id,
+      previousEmail: resetRecord.email,
+      updates: { password_hash: hashedPassword },
+    });
+
     // Mark token as used
     await pool.query(
       'UPDATE password_resets SET used = true WHERE id = $1',
@@ -2925,6 +3043,13 @@ const verifyEmailSetPasswordGoogleUser = async (req, res) => {
         [hashedPassword, user.id]
       );
 
+      await syncGroupUserFields({
+        groupId: user.group_id,
+        userId: user.id,
+        previousEmail: user.email,
+        updates: { password_hash: hashedPassword },
+      });
+
       // Mark verification token as used
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
@@ -3272,6 +3397,13 @@ const verifyChangePassword = async (req, res) => {
 
       await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [hashed, user.id]);
 
+      await syncGroupUserFields({
+        groupId: app.group_id,
+        userId: user.id,
+        previousEmail: user.email,
+        updates: { password_hash: hashed },
+      });
+
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
       sendAppUserEmail({
@@ -3536,6 +3668,13 @@ const patchUserProfile = async (req, res) => {
       if (updateResult.rows.length > 0) {
         updatedUser = { ...updateResult.rows[0] };
       }
+
+      await syncGroupUserFields({
+        groupId: req.devApp.group_id,
+        userId,
+        previousEmail: user.email,
+        updates: allowed,
+      });
     }
 
     if (typeof updatedUser.extra === 'string') {
@@ -3573,6 +3712,15 @@ const confirmUserUpdate = async (req, res) => {
     if (q.rows.length === 0) return res.status(400).json({ success: false, message: 'Invalid or expired token' });
     const pending = q.rows[0];
 
+    const userCtxRes = await pool.query(
+      `SELECT u.email AS previous_email, da.group_id
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE u.id = $1`,
+      [pending.user_id]
+    );
+    const userCtx = userCtxRes.rows[0] || {};
+
     // Apply payload
     const payload = pending.payload || {};
     const updates = [];
@@ -3586,6 +3734,13 @@ const confirmUserUpdate = async (req, res) => {
     if (updates.length > 0) {
       params.push(pending.user_id);
       await pool.query(`UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${idx}`, params);
+
+      await syncGroupUserFields({
+        groupId: userCtx.group_id,
+        userId: pending.user_id,
+        previousEmail: userCtx.previous_email,
+        updates: payload,
+      });
     }
 
     // mark pending used
@@ -3622,6 +3777,7 @@ const getDeveloperGroups = async (req, res) => {
         name,
         description,
         use_common_google_oauth,
+        COALESCE(use_common_email, false) AS use_common_email,
         use_common_username,
         use_common_name,
         use_common_password,

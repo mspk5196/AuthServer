@@ -680,4 +680,118 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(res.statusCode, 200);
     assert.ok(res.body.includes('Confirm Account Deletion'));
   });
+
+  it('enableCommonMode includes app_id in group_user_logins and sends password reset emails', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const queries = [];
+
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM app_groups')) {
+        return { rows: [{ id: 'grp-1', name: 'Suite' }] };
+      }
+      return { rows: [] };
+    };
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        queries.push({ sql, params });
+        if (sql.includes('FROM users u') && sql.includes('LOWER(u.email) = LOWER($2)')) {
+          return { rows: [{ id: 'u-1', app_id: 'app-1' }, { id: 'u-2', app_id: 'app-2' }] };
+        }
+        if (sql.includes('SELECT id FROM group_user_logins')) {
+          return { rows: [] };
+        }
+        if (sql.includes('HAVING COUNT(DISTINCT da.id) > 1')) {
+          return {
+            rows: [{
+              email: 'shared@example.com',
+              user_id: 'u-1',
+              name: 'Shared User',
+              app_name: 'App One',
+              support_email: 'support@example.com',
+              email_smtp_profile_name: null,
+            }],
+          };
+        }
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const usernameRes = createMockRes();
+    await groupSettings.enableCommonMode(
+      {
+        user: { developerId: 'dev-1' },
+        params: { groupId: 'grp-1' },
+        body: { field: 'username', resolutions: { 'shared@example.com': 'shared_user' } },
+      },
+      usernameRes
+    );
+    assert.equal(usernameRes.statusCode, 200);
+    assert.equal(usernameRes.body.success, true);
+
+    const gulInsert = queries.find((q) => q.sql.includes('INSERT INTO group_user_logins'));
+    assert.ok(gulInsert, 'Expected INSERT INTO group_user_logins');
+    assert.ok(gulInsert.sql.includes('app_id'), 'Expected app_id in group_user_logins INSERT');
+
+    const pwRes = createMockRes();
+    await groupSettings.enableCommonMode(
+      {
+        user: { developerId: 'dev-1' },
+        params: { groupId: 'grp-1' },
+        body: { field: 'password', resolutions: {} },
+      },
+      pwRes
+    );
+    assert.equal(pwRes.statusCode, 200);
+    assert.equal(pwRes.body.data.pending_password_resets, true);
+    assert.equal(pwRes.body.data.emails_queued, 1);
+  });
+
+  it('confirmUserUpdate propagates email, username, and name to sibling apps when use_common_* enabled', async () => {
+    const queries = [];
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM pending_user_updates')) {
+        return {
+          rows: [{
+            id: 'upd-1',
+            user_id: 'u-1',
+            payload: { email: 'new@example.com', username: 'new_uname', name: 'New Name' },
+          }],
+        };
+      }
+      if (sql.includes('u.email AS previous_email, da.group_id')) {
+        return { rows: [{ previous_email: 'old@example.com', group_id: 'grp-1' }] };
+      }
+      if (sql.includes('use_common_email')) {
+        return {
+          rows: [{
+            id: 'grp-1',
+            use_common_email: true,
+            use_common_username: true,
+            use_common_name: true,
+            use_common_password: false,
+            use_common_extra_fields_data: false,
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.confirmUserUpdate({ query: { token: 'upd-tok-1' } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.ok(res.body.includes('Profile changes confirmed'));
+
+    const siblingSync = queries.find(
+      (q) => q.sql.includes('UPDATE users u') && q.sql.includes('da.group_id =')
+    );
+    assert.ok(siblingSync, 'Expected sibling users update across group');
+    assert.ok(siblingSync.params.includes('new@example.com'));
+    assert.ok(siblingSync.params.includes('new_uname'));
+    assert.ok(siblingSync.params.includes('New Name'));
+    assert.ok(siblingSync.params.includes('old@example.com'));
+  });
 });

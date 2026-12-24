@@ -1,4 +1,15 @@
+const crypto = require('crypto');
 const pool = require('../config/db');
+const { sendAppUserEmail } = require('../utils/emailServiceClient');
+const { buildPasswordResetEmail } = require('../templates/emailTemplates');
+
+const COMMON_FIELD_COLUMNS = {
+  email: 'use_common_email',
+  username: 'use_common_username',
+  name: 'use_common_name',
+  password: 'use_common_password',
+  extra_fields_data: 'use_common_extra_fields_data',
+};
 
 /**
  * Get group settings including OAuth, extra fields, and statistics
@@ -915,13 +926,20 @@ const deleteExtraFieldData = async (req, res) => {
 };
 
 /**
- * Detect conflicts when enabling common mode for username/name/password/extra_fields
+ * Detect conflicts when enabling common mode for email/username/name/password/extra_fields
  */
 const detectCommonModeConflicts = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const { field } = req.query; // 'username', 'name', 'password', 'extra_fields'
+    const { field } = req.query; // 'email', 'username', 'name', 'password', 'extra_fields_data', 'all'
+
+    if (field && field !== 'all' && !COMMON_FIELD_COLUMNS[field]) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid common mode field'
+      });
+    }
 
     // Verify group ownership
     const groupCheck = await pool.query(
@@ -938,18 +956,42 @@ const detectCommonModeConflicts = async (req, res) => {
 
     const conflicts = [];
 
+    if (field === 'email' || field === 'all') {
+      // Find users sharing username or google_id with different emails across apps in the group
+      const emailConflicts = await pool.query(`
+        SELECT 
+          COALESCE(NULLIF(u.username, ''), 'google:' || u.google_id) AS identity_key,
+          ARRAY_AGG(DISTINCT LOWER(u.email) ORDER BY LOWER(u.email)) AS emails,
+          ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) AS apps,
+          COUNT(DISTINCT LOWER(u.email)) AS distinct_count
+        FROM users u
+        JOIN dev_apps da ON u.app_id = da.id
+        WHERE da.group_id = $1
+          AND (NULLIF(u.username, '') IS NOT NULL OR NULLIF(u.google_id, '') IS NOT NULL)
+        GROUP BY COALESCE(NULLIF(u.username, ''), 'google:' || u.google_id)
+        HAVING COUNT(DISTINCT LOWER(u.email)) > 1
+      `, [groupId]);
+
+      if (emailConflicts.rows.length > 0) {
+        conflicts.push({
+          field: 'email',
+          conflicts: emailConflicts.rows
+        });
+      }
+    }
+
     if (field === 'username' || field === 'all') {
       // Find users with different usernames across apps in the group
       const usernameConflicts = await pool.query(`
         SELECT 
-          u.email,
+          LOWER(u.email) AS email,
           ARRAY_AGG(DISTINCT u.username ORDER BY u.username) as usernames,
           ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) as apps,
           COUNT(DISTINCT u.username) as distinct_count
         FROM users u
         JOIN dev_apps da ON u.app_id = da.id
-        WHERE da.group_id = $1 AND u.username IS NOT NULL
-        GROUP BY u.email
+        WHERE da.group_id = $1 AND NULLIF(u.username, '') IS NOT NULL
+        GROUP BY LOWER(u.email)
         HAVING COUNT(DISTINCT u.username) > 1
       `, [groupId]);
 
@@ -965,14 +1007,14 @@ const detectCommonModeConflicts = async (req, res) => {
       // Find users with different names across apps in the group
       const nameConflicts = await pool.query(`
         SELECT 
-          u.email,
+          LOWER(u.email) AS email,
           ARRAY_AGG(DISTINCT u.name ORDER BY u.name) as names,
           ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) as apps,
           COUNT(DISTINCT u.name) as distinct_count
         FROM users u
         JOIN dev_apps da ON u.app_id = da.id
-        WHERE da.group_id = $1 AND u.name IS NOT NULL
-        GROUP BY u.email
+        WHERE da.group_id = $1 AND NULLIF(u.name, '') IS NOT NULL
+        GROUP BY LOWER(u.email)
         HAVING COUNT(DISTINCT u.name) > 1
       `, [groupId]);
 
@@ -985,17 +1027,16 @@ const detectCommonModeConflicts = async (req, res) => {
     }
 
     if (field === 'password' || field === 'all') {
-      // For passwords, just check if user exists in multiple apps
-      // (we'll need to send password reset emails)
+      // For passwords, check if user exists in multiple apps
       const passwordConflicts = await pool.query(`
         SELECT 
-          u.email,
+          LOWER(u.email) AS email,
           COUNT(DISTINCT da.id) as app_count,
           ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) as apps
         FROM users u
         JOIN dev_apps da ON u.app_id = da.id
         WHERE da.group_id = $1
-        GROUP BY u.email
+        GROUP BY LOWER(u.email)
         HAVING COUNT(DISTINCT da.id) > 1
       `, [groupId]);
 
@@ -1028,18 +1069,25 @@ const detectCommonModeConflicts = async (req, res) => {
 };
 
 /**
- * Enable common mode for a field (username/name/password/extra_fields)
+ * Enable common mode for a field (email/username/name/password/extra_fields_data)
  */
 const enableCommonMode = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const { field, resolutions } = req.body; // field: 'username', 'name', 'password', 'extra_fields_data'
-                                              // resolutions: { email: selectedValue, ... }
+    const { field, resolutions } = req.body;
+
+    const fieldColumn = COMMON_FIELD_COLUMNS[field];
+    if (!fieldColumn) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid common mode field'
+      });
+    }
 
     // Verify group ownership
     const groupCheck = await pool.query(
-      'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+      'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
       [groupId, developerId]
     );
 
@@ -1051,97 +1099,165 @@ const enableCommonMode = async (req, res) => {
     }
 
     const client = await pool.connect();
+    let pendingResetEmails = [];
     try {
       await client.query('BEGIN');
 
       // Update group setting
-      const fieldColumn = `use_common_${field}`;
       await client.query(
         `UPDATE app_groups SET ${fieldColumn} = true WHERE id = $1`,
         [groupId]
       );
 
-      // Apply resolutions and update group_user_logins
+      // Apply resolutions across ALL matching user rows in the group & upsert group_user_logins with app_id
       if (resolutions && typeof resolutions === 'object') {
-        for (const [email, value] of Object.entries(resolutions)) {
-          // Get user IDs for this email in the group
-          const userIds = await client.query(`
-            SELECT u.id
-            FROM users u
-            JOIN dev_apps da ON u.app_id = da.id
-            WHERE da.group_id = $1 AND u.email = $2
-          `, [groupId, email]);
+        for (const [key, value] of Object.entries(resolutions)) {
+          if (value === undefined || value === null || value === '') continue;
 
-          if (userIds.rows.length > 0) {
-            const userId = userIds.rows[0].id;
+          if (field === 'email') {
+            const normalizedEmail = String(value).trim().toLowerCase();
+            const isGoogleKey = key.startsWith('google:');
+            const rawKey = isGoogleKey ? key.slice('google:'.length) : key;
 
-            // Check if group_user_logins entry exists
-            const gulCheck = await client.query(
-              'SELECT id FROM group_user_logins WHERE user_id = $1 AND group_id = $2',
-              [userId, groupId]
-            );
+            const matchingUsers = await client.query(`
+              SELECT u.id, u.app_id
+              FROM users u
+              JOIN dev_apps da ON u.app_id = da.id
+              WHERE da.group_id = $1
+                AND ${isGoogleKey ? 'u.google_id = $2' : 'u.username = $2'}
+            `, [groupId, rawKey]);
 
-            if (field === 'username') {
-              if (gulCheck.rows.length > 0) {
-                await client.query(
-                  'UPDATE group_user_logins SET common_username = $1 WHERE user_id = $2 AND group_id = $3',
-                  [value, userId, groupId]
+            if (matchingUsers.rows.length > 0) {
+              await client.query(`
+                UPDATE users u
+                SET email = $1, updated_at = NOW()
+                FROM dev_apps da
+                WHERE u.app_id = da.id
+                  AND da.group_id = $2
+                  AND ${isGoogleKey ? 'u.google_id = $3' : 'u.username = $3'}
+              `, [normalizedEmail, groupId, rawKey]);
+            }
+          } else if (field === 'username' || field === 'name') {
+            const matchingUsers = await client.query(`
+              SELECT u.id, u.app_id
+              FROM users u
+              JOIN dev_apps da ON u.app_id = da.id
+              WHERE da.group_id = $1 AND LOWER(u.email) = LOWER($2)
+            `, [groupId, key]);
+
+            if (matchingUsers.rows.length > 0) {
+              await client.query(`
+                UPDATE users u
+                SET ${field} = $1, updated_at = NOW()
+                FROM dev_apps da
+                WHERE u.app_id = da.id
+                  AND da.group_id = $2
+                  AND LOWER(u.email) = LOWER($3)
+              `, [value, groupId, key]);
+
+              const commonCol = field === 'username' ? 'common_username' : 'common_name';
+              for (const row of matchingUsers.rows) {
+                const gulCheck = await client.query(
+                  'SELECT id FROM group_user_logins WHERE user_id = $1 AND group_id = $2',
+                  [row.id, groupId]
                 );
-              } else {
-                await client.query(
-                  'INSERT INTO group_user_logins (user_id, group_id, common_username) VALUES ($1, $2, $3)',
-                  [userId, groupId, value]
-                );
-              }
-            } else if (field === 'name') {
-              if (gulCheck.rows.length > 0) {
-                await client.query(
-                  'UPDATE group_user_logins SET common_name = $1 WHERE user_id = $2 AND group_id = $3',
-                  [value, userId, groupId]
-                );
-              } else {
-                await client.query(
-                  'INSERT INTO group_user_logins (user_id, group_id, common_name) VALUES ($1, $2, $3)',
-                  [userId, groupId, value]
-                );
+                if (gulCheck.rows.length > 0) {
+                  await client.query(
+                    `UPDATE group_user_logins SET ${commonCol} = $1 WHERE user_id = $2 AND group_id = $3`,
+                    [value, row.id, groupId]
+                  );
+                } else {
+                  await client.query(
+                    `INSERT INTO group_user_logins (user_id, group_id, app_id, ${commonCol}) VALUES ($1, $2, $3, $4)`,
+                    [row.id, groupId, row.app_id, value]
+                  );
+                }
               }
             }
           }
         }
       }
 
-      // If enabling common password, create pending password resets
+      // Backfill missing username/name across member apps when no conflict existed
+      if (field === 'username' || field === 'name') {
+        await client.query(`
+          WITH canonical AS (
+            SELECT LOWER(u.email) AS email_key, MIN(u.${field}) AS canonical_val
+            FROM users u
+            JOIN dev_apps da ON u.app_id = da.id
+            WHERE da.group_id = $1 AND u.${field} IS NOT NULL AND u.${field} <> ''
+            GROUP BY LOWER(u.email)
+          )
+          UPDATE users u
+          SET ${field} = c.canonical_val, updated_at = NOW()
+          FROM dev_apps da, canonical c
+          WHERE u.app_id = da.id
+            AND da.group_id = $1
+            AND LOWER(u.email) = c.email_key
+            AND (u.${field} IS NULL OR u.${field} = '')
+        `, [groupId]);
+      }
+
+      // If enabling common password, issue reset tokens & queue password unification emails
       if (field === 'password') {
         const usersNeedingReset = await client.query(`
-          SELECT DISTINCT u.email
+          SELECT
+            LOWER(u.email) AS email,
+            MIN(u.id::text)::uuid AS user_id,
+            MIN(u.name) AS name,
+            MIN(da.app_name) AS app_name,
+            MIN(da.support_email) AS support_email,
+            MIN(to_jsonb(da)->>'email_smtp_profile_name') AS email_smtp_profile_name
           FROM users u
           JOIN dev_apps da ON u.app_id = da.id
           WHERE da.group_id = $1
-          GROUP BY u.email
+          GROUP BY LOWER(u.email)
           HAVING COUNT(DISTINCT da.id) > 1
         `, [groupId]);
 
-        for (const user of usersNeedingReset.rows) {
-          const resetToken = require('crypto').randomBytes(32).toString('hex');
+        for (const u of usersNeedingReset.rows) {
+          const resetToken = crypto.randomBytes(32).toString('hex');
           await client.query(`
-            INSERT INTO pending_password_resets (
-              user_email, group_id, reset_token, reason, expires_at
-            ) VALUES ($1, $2, $3, 'common_mode_enabled', NOW() + INTERVAL '7 days')
-          `, [user.email, groupId, resetToken]);
+            INSERT INTO password_resets (user_id, token, expires_at, used, created_at)
+            VALUES ($1, $2, NOW() + INTERVAL '7 days', false, NOW())
+          `, [u.user_id, resetToken]);
 
-          // TODO: Send email to user with reset link
-          // const resetUrl = `${process.env.FRONTEND_URL}/reset-password?token=${resetToken}`;
-          // sendMail({ to: user.email, subject: 'Set Your Password', ... });
+          const backendBase = (process.env.BACKEND_URL || process.env.API_BASE_URL || '').replace(/\/$/, '');
+          pendingResetEmails.push({
+            to: u.email,
+            name: u.name,
+            appName: u.app_name || groupCheck.rows[0].name,
+            supportEmail: u.support_email,
+            smtpProfileName: u.email_smtp_profile_name || 'default',
+            resetUrl: `${backendBase}/api/v1/auth/reset-password?token=${resetToken}`,
+          });
         }
       }
 
       await client.query('COMMIT');
 
+      // Send queued password unification emails outside the transaction
+      for (const mail of pendingResetEmails) {
+        sendAppUserEmail({
+          to: mail.to,
+          subject: `Set your unified password for ${mail.appName}`,
+          html: buildPasswordResetEmail({
+            name: mail.name,
+            resetUrl: mail.resetUrl,
+            supportEmail: mail.supportEmail,
+          }),
+          fromName: mail.appName,
+          smtpProfileName: mail.smtpProfileName,
+          metadata: { groupId, event: 'common_password_enabled' },
+        }).catch(err => console.error('Common password reset email error:', err));
+      }
+
       res.json({
         success: true,
         message: `Common ${field} mode enabled successfully`,
         data: {
-          pending_password_resets: field === 'password' ? true : false
+          pending_password_resets: field === 'password' && pendingResetEmails.length > 0,
+          emails_queued: pendingResetEmails.length
         }
       });
 
@@ -1169,7 +1285,15 @@ const disableCommonMode = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const { field } = req.body; // 'username', 'name', 'password', 'extra_fields_data'
+    const { field } = req.body;
+
+    const fieldColumn = COMMON_FIELD_COLUMNS[field];
+    if (!fieldColumn) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid common mode field'
+      });
+    }
 
     // Verify group ownership
     const groupCheck = await pool.query(
@@ -1188,11 +1312,11 @@ const disableCommonMode = async (req, res) => {
     try {
       await client.query('BEGIN');
 
-      // Copy common data to each app's user record
+      // Copy common data to each app's user record before disabling
       if (field === 'username') {
         await client.query(`
           UPDATE users u
-          SET username = gul.common_username
+          SET username = gul.common_username, updated_at = NOW()
           FROM group_user_logins gul, dev_apps da
           WHERE u.id = gul.user_id
             AND u.app_id = da.id
@@ -1202,7 +1326,7 @@ const disableCommonMode = async (req, res) => {
       } else if (field === 'name') {
         await client.query(`
           UPDATE users u
-          SET name = gul.common_name
+          SET name = gul.common_name, updated_at = NOW()
           FROM group_user_logins gul, dev_apps da
           WHERE u.id = gul.user_id
             AND u.app_id = da.id
@@ -1212,7 +1336,7 @@ const disableCommonMode = async (req, res) => {
       } else if (field === 'password') {
         await client.query(`
           UPDATE users u
-          SET password_hash = gul.common_password_hash
+          SET password_hash = gul.common_password_hash, updated_at = NOW()
           FROM group_user_logins gul, dev_apps da
           WHERE u.id = gul.user_id
             AND u.app_id = da.id
@@ -1222,7 +1346,6 @@ const disableCommonMode = async (req, res) => {
       }
 
       // Update group setting
-      const fieldColumn = `use_common_${field}`;
       await client.query(
         `UPDATE app_groups SET ${fieldColumn} = false WHERE id = $1`,
         [groupId]

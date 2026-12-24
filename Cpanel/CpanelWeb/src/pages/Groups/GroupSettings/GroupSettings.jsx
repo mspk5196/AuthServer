@@ -94,6 +94,7 @@ export default function GroupSettings() {
 
   // Data Management
   const [dataManagementSettings, setDataManagementSettings] = useState({
+    useCommonEmail: false,
     useCommonUsername: false,
     useCommonName: false,
     useCommonPassword: false,
@@ -132,6 +133,7 @@ export default function GroupSettings() {
         setCommonExtraFields(groupData.common_extra_fields || []);
         
         setDataManagementSettings({
+          useCommonEmail: groupData.use_common_email || false,
           useCommonUsername: groupData.use_common_username || false,
           useCommonName: groupData.use_common_name || false,
           useCommonPassword: groupData.use_common_password || false,
@@ -1319,11 +1321,38 @@ export default function GroupSettings() {
             <div>
               <h3 className="text-base font-semibold text-slate-900">Synchronized User Data Management</h3>
               <p className="text-xs text-slate-500 mt-1">
-                Configure whether user attributes (username, display name, password) are unified across member apps or managed independently per-app.
+                Configure whether user attributes (email, username, display name, password) are unified across member apps or managed independently per-app.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Email Card */}
+              <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <span className="p-1.5 bg-indigo-50 text-indigo-600 rounded-lg">✉️</span>
+                      Email
+                    </h4>
+                    <input
+                      type="checkbox"
+                      checked={dataManagementSettings.useCommonEmail}
+                      onChange={(e) => handleDataManagementToggle('email', e.target.checked)}
+                      disabled={saving}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 h-4 w-4"
+                    />
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    {dataManagementSettings.useCommonEmail ? (
+                      <span className="text-indigo-700 font-semibold">✓ Unified across all member apps</span>
+                    ) : (
+                      <span className="text-slate-500">Independent email updates per app</span>
+                    )}
+                  </p>
+                </div>
+                <span className="text-[11px] text-slate-400">Syncs verified email changes across all member apps.</span>
+              </div>
+
               {/* Username Card */}
               <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-3 flex flex-col justify-between">
                 <div>
@@ -2064,20 +2093,30 @@ export default function GroupSettings() {
             <div className="flex-1 overflow-y-auto space-y-3 pr-1">
               {conflicts.map((conflictGroup) => (
                 <div key={conflictGroup.field} className="space-y-3">
-                  {conflictGroup.conflicts.map((conflict, idx) => (
+                  {conflictGroup.conflicts.map((conflict, idx) => {
+                    const resolutionKey = conflictGroup.field === 'email' ? conflict.identity_key : conflict.email;
+                    const options =
+                      conflictGroup.field === 'email'
+                        ? conflict.emails
+                        : conflictGroup.field === 'username'
+                          ? conflict.usernames
+                          : conflict.names;
+                    return (
                     <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-2">
-                      <div className="font-semibold text-slate-900">User: {conflict.email}</div>
+                      <div className="font-semibold text-slate-900">
+                        {conflictGroup.field === 'email' ? `Identity: ${conflict.identity_key}` : `User: ${conflict.email}`}
+                      </div>
                       <div className="flex items-center gap-3 flex-wrap">
-                        {(conflictGroup.field === 'username' ? conflict.usernames : conflict.names).map((val, vIdx) => (
+                        {(options || []).map((val, vIdx) => (
                           <label key={vIdx} className="flex items-center gap-2 cursor-pointer bg-white px-3 py-1.5 rounded-lg border border-slate-200">
                             <input
                               type="radio"
-                              name={`${conflictGroup.field}-${conflict.email}`}
+                              name={`${conflictGroup.field}-${resolutionKey}`}
                               value={val}
-                              checked={resolutions[conflict.email] === val}
+                              checked={resolutions[resolutionKey] === val}
                               onChange={(e) => setResolutions(prev => ({
                                 ...prev,
-                                [conflict.email]: e.target.value
+                                [resolutionKey]: e.target.value
                               }))}
                               className="text-indigo-600"
                             />
@@ -2087,7 +2126,8 @@ export default function GroupSettings() {
                       </div>
                       <p className="text-[11px] text-slate-400">Apps: {conflict.apps.join(', ')}</p>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ))}
             </div>

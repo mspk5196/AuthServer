@@ -1,4 +1,4 @@
-$env:VERSION='v1.6.'
+$env:VERSION='v1.6.7'
 
 # 1. Stage and commit the group sync changes on development
 git add .

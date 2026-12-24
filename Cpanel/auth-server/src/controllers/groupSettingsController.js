@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const pool = require('../config/db');
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
-const { buildPasswordResetEmail } = require('../templates/emailTemplates');
+const { buildCommonPasswordEmail } = require('../templates/emailTemplates');
 
 const COMMON_FIELD_COLUMNS = {
   email: 'use_common_email',
@@ -1206,6 +1206,7 @@ const enableCommonMode = async (req, res) => {
             MIN(u.id::text)::uuid AS user_id,
             MIN(u.name) AS name,
             MIN(da.app_name) AS app_name,
+            ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) AS app_names,
             MIN(da.support_email) AS support_email,
             MIN(to_jsonb(da)->>'email_smtp_profile_name') AS email_smtp_profile_name
           FROM users u
@@ -1226,7 +1227,8 @@ const enableCommonMode = async (req, res) => {
           pendingResetEmails.push({
             to: u.email,
             name: u.name,
-            appName: u.app_name || groupCheck.rows[0].name,
+            groupName: groupCheck.rows[0].name,
+            appNames: Array.isArray(u.app_names) && u.app_names.length > 0 ? u.app_names : [u.app_name].filter(Boolean),
             supportEmail: u.support_email,
             smtpProfileName: u.email_smtp_profile_name || 'default',
             resetUrl: `${backendBase}/api/v1/auth/reset-password?token=${resetToken}`,
@@ -1240,15 +1242,17 @@ const enableCommonMode = async (req, res) => {
       for (const mail of pendingResetEmails) {
         sendAppUserEmail({
           to: mail.to,
-          subject: `Set your unified password for ${mail.appName}`,
-          html: buildPasswordResetEmail({
+          subject: `Set your unified password for ${mail.groupName}`,
+          html: buildCommonPasswordEmail({
             name: mail.name,
+            groupName: mail.groupName,
+            appNames: mail.appNames,
             resetUrl: mail.resetUrl,
             supportEmail: mail.supportEmail,
           }),
-          fromName: mail.appName,
+          fromName: mail.groupName,
           smtpProfileName: mail.smtpProfileName,
-          metadata: { groupId, event: 'common_password_enabled' },
+          metadata: { groupId, groupName: mail.groupName, appNames: mail.appNames, event: 'common_password_enabled' },
         }).catch(err => console.error('Common password reset email error:', err));
       }
 

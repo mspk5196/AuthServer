@@ -709,6 +709,7 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
               user_id: 'u-1',
               name: 'Shared User',
               app_name: 'App One',
+              app_names: ['App One', 'App Two'],
               support_email: 'support@example.com',
               email_smtp_profile_name: null,
             }],

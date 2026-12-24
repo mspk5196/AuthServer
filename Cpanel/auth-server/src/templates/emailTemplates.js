@@ -32,6 +32,23 @@ const buildPasswordResetEmail = ({ name, resetUrl, supportEmail }) => `
   ${supportLine(supportEmail)}
 `;
 
+// Unified group password setup
+const buildCommonPasswordEmail = ({ name, groupName, appNames = [], resetUrl, supportEmail }) => {
+  const appsList = Array.isArray(appNames) && appNames.length > 0
+    ? `<ul>${appNames.map((app) => `<li>${app}</li>`).join('')}</ul>`
+    : '';
+  return `
+  <h2>Set Your Unified Password for ${groupName}</h2>
+  <p>Hi ${name || 'there'},</p>
+  <p><strong>${groupName}</strong> has enabled a single unified password across its applications${appsList ? ':' : '.'}</p>
+  ${appsList}
+  <p>Click the button below to set your unified password. Once set, this password will apply to all of the applications above:</p>
+  ${actionButton(resetUrl, 'Set Unified Password')}
+  <p>This link will expire in 7 days.</p>
+  ${supportLine(supportEmail)}
+`;
+};
+
 // Change password link
 const buildChangePasswordLinkEmail = ({ appName, name, verificationUrl, supportEmail }) => `
   <h2>Change your password on ${appName}</h2>
@@ -191,6 +208,7 @@ const buildAppDeleteConfirmationEmail = ({ appName, developerName, confirmationU
 module.exports = {
   buildWelcomeVerificationEmail,
   buildPasswordResetEmail,
+  buildCommonPasswordEmail,
   buildChangePasswordLinkEmail,
   buildPasswordChangedEmail,
   buildEmailVerificationEmail,

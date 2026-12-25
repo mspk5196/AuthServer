@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.6.10"
+$env:VERSION = "v1.6.11"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Fixed UI rendering of group apps with unified account center"
+git commit -m "Fixed error in account center"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

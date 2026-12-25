@@ -365,18 +365,23 @@ const logoutAllApps = async (req, res) => {
     const { user } = auth;
 
     let deletedCount = 0;
-    if (user.group_account_id) {
-      const delRes = await pool.query(
-        `DELETE FROM user_refresh_tokens urt
-         USING users u
-         WHERE urt.user_id = u.id
-           AND u.group_account_id = $1`,
-        [user.group_account_id]
-      );
-      deletedCount = delRes.rowCount || 0;
-    } else {
-      const delRes = await pool.query('DELETE FROM user_refresh_tokens WHERE user_id = $1', [user.id]);
-      deletedCount = delRes.rowCount || 0;
+    try {
+      if (user.group_account_id) {
+        const delRes = await pool.query(
+          `DELETE FROM user_refresh_tokens urt
+           USING users u
+           WHERE urt.user_id = u.id
+             AND u.group_account_id = $1`,
+          [user.group_account_id]
+        );
+        deletedCount = delRes.rowCount || 0;
+      } else {
+        const delRes = await pool.query('DELETE FROM user_refresh_tokens WHERE user_id = $1', [user.id]);
+        deletedCount = delRes.rowCount || 0;
+      }
+    } catch (e) {
+      if (e.code !== '42P01') throw e;
+      deletedCount = 0;
     }
 
     res.json({
@@ -421,13 +426,19 @@ const getAccountCenterOverview = async (req, res) => {
         [user.group_account_id]
       );
 
-      const sessionsRes = await pool.query(
-        `SELECT COUNT(*)::int AS active_sessions
-         FROM user_refresh_tokens urt
-         JOIN users u ON urt.user_id = u.id
-         WHERE u.group_account_id = $1 AND urt.expires_at > NOW()`,
-        [user.group_account_id]
-      );
+      let activeSessions = 0;
+      try {
+        const sessionsRes = await pool.query(
+          `SELECT COUNT(*)::int AS active_sessions
+           FROM user_refresh_tokens urt
+           JOIN users u ON urt.user_id = u.id
+           WHERE u.group_account_id = $1 AND urt.expires_at > NOW()`,
+          [user.group_account_id]
+        );
+        activeSessions = sessionsRes.rows[0]?.active_sessions || 0;
+      } catch (e) {
+        if (e.code !== '42P01') throw e;
+      }
 
       return res.json({
         success: true,
@@ -441,17 +452,23 @@ const getAccountCenterOverview = async (req, res) => {
           },
           profile,
           connected_apps: connectedAppsRes.rows,
-          active_sessions: sessionsRes.rows[0]?.active_sessions || 0,
+          active_sessions: activeSessions,
         },
       });
     }
 
     // Per-app fallback so headless SDK consumers get a consistent response shape
-    const sessionsRes = await pool.query(
-      `SELECT COUNT(*)::int AS active_sessions
-       FROM user_refresh_tokens WHERE user_id = $1 AND expires_at > NOW()`,
-      [user.id]
-    );
+    let activeSessions = 0;
+    try {
+      const sessionsRes = await pool.query(
+        `SELECT COUNT(*)::int AS active_sessions
+         FROM user_refresh_tokens WHERE user_id = $1 AND expires_at > NOW()`,
+        [user.id]
+      );
+      activeSessions = sessionsRes.rows[0]?.active_sessions || 0;
+    } catch (e) {
+      if (e.code !== '42P01') throw e;
+    }
 
     res.json({
       success: true,
@@ -476,7 +493,7 @@ const getAccountCenterOverview = async (req, res) => {
           last_login: user.last_login,
           joined_at: user.created_at,
         }],
-        active_sessions: sessionsRes.rows[0]?.active_sessions || 0,
+        active_sessions: activeSessions,
       },
     });
   } catch (err) {

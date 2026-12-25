@@ -669,7 +669,9 @@ const blockUserFromGroup = async (req, res) => {
            USING users u
            WHERE urt.user_id = u.id AND u.group_account_id = $1`,
           [gaId]
-        );
+        ).catch((e) => {
+          if (e.code !== '42P01') throw e;
+        });
         return res.json({
           success: true,
           message: 'Group account blocked across all connected apps and active sessions revoked',
@@ -829,7 +831,9 @@ const bulkBlockUsers = async (req, res) => {
              USING users u
              WHERE urt.user_id = u.id AND u.group_account_id = ANY($1::uuid[])`,
             [gaIds]
-          );
+          ).catch((e) => {
+            if (e.code !== '42P01') throw e;
+          });
           blockedCount = gaIds.length;
         }
       } else {

@@ -13,6 +13,11 @@ const {
   findOrCreateGroupAccount,
   mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
+const {
+  registerCustomHostname,
+  getCustomHostname,
+  deleteCustomHostname,
+} = require('../utils/cloudflareSaas');
 
 const COMMON_FIELD_COLUMNS = {
   email: 'use_common_email',
@@ -2067,12 +2072,29 @@ const registerCustomAccountDomain = async (req, res) => {
       [normalized, verifyToken, groupId]
     );
 
+    // Best-effort sync with Cloudflare for SaaS if configured
+    let cloudflare = null;
+    try {
+      const cfRes = await registerCustomHostname(normalized);
+      if (cfRes.enabled) {
+        cloudflare = cfRes.ok
+          ? {
+              status: cfRes.record?.status || 'pending',
+              ssl_status: cfRes.record?.ssl?.status || 'initializing',
+            }
+          : { error: cfRes.error };
+      }
+    } catch (cfErr) {
+      cloudflare = { error: cfErr.message };
+    }
+
     res.json({
       success: true,
       message: 'Custom domain registered. Add the DNS records below and click Verify.',
       data: {
         domain: normalized,
         status: 'pending',
+        cloudflare,
         dns_records: [
           { type: 'TXT', host: `_auth-verify.${normalized}`, value: verifyToken },
           { type: 'CNAME', host: normalized, value: cnameTarget },
@@ -2135,10 +2157,27 @@ const verifyCustomAccountDomain = async (req, res) => {
          WHERE id = $1`,
         [groupId]
       );
+
+      let cloudflare = null;
+      try {
+        let cfRes = await getCustomHostname(domain);
+        if (cfRes.enabled && !cfRes.record) {
+          cfRes = await registerCustomHostname(domain);
+        }
+        if (cfRes.enabled) {
+          cloudflare = {
+            status: cfRes.record?.status || 'pending',
+            ssl_status: cfRes.record?.ssl?.status || 'initializing',
+          };
+        }
+      } catch (cfErr) {
+        cloudflare = { error: cfErr.message };
+      }
+
       return res.json({
         success: true,
         message: `Domain ${domain} verified successfully`,
-        data: { domain, status: 'verified', txt_verified: true, cname_verified: true },
+        data: { domain, status: 'verified', txt_verified: true, cname_verified: true, cloudflare },
       });
     }
 
@@ -2168,12 +2207,14 @@ const removeCustomAccountDomain = async (req, res) => {
     const { groupId } = req.params;
 
     const groupCheck = await pool.query(
-      'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+      'SELECT id, custom_account_domain FROM app_groups WHERE id = $1 AND developer_id = $2',
       [groupId, developerId]
     );
     if (groupCheck.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Group not found' });
     }
+
+    const previousDomain = groupCheck.rows[0].custom_account_domain;
 
     await pool.query(
       `UPDATE app_groups
@@ -2185,6 +2226,12 @@ const removeCustomAccountDomain = async (req, res) => {
        WHERE id = $1`,
       [groupId]
     );
+
+    if (previousDomain) {
+      deleteCustomHostname(previousDomain).catch((e) =>
+        console.warn('Cloudflare deleteCustomHostname warning:', e.message)
+      );
+    }
 
     res.json({ success: true, message: 'Custom domain removed' });
   } catch (error) {

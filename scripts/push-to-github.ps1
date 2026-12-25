@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.6.12"
+$env:VERSION = "v1.7.0"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Fixed error while deleting a app in cpanel"
+git commit -m "Implemented cloudflare for SaaS"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

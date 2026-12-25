@@ -41,6 +41,8 @@ export const authService = {
         message: response.message
       };
     }
+    // Expect backend to set httpOnly cookies for access/refresh tokens.
+    // Do not store tokens in frontend. Normalize developer/user payload below.
 
     // Normalize developer/user payload
     const developer =

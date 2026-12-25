@@ -14,6 +14,24 @@ const {
   ensureAppMembership,
   mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
+
+/**
+ * Returns true if the unified group_account has revoked sessions after token iat.
+ */
+async function isGroupTokenRevoked(groupAccountId, decodedIat) {
+  if (!groupAccountId || !decodedIat) return false;
+  try {
+    const gaRes = await pool.query(
+      `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
+       FROM group_accounts ga WHERE ga.id = $1`,
+      [groupAccountId]
+    );
+    const validAfter = gaRes.rows[0]?.tokens_valid_after;
+    return Boolean(validAfter && decodedIat * 1000 + 999 < new Date(validAfter).getTime());
+  } catch (_) {
+    return false;
+  }
+}
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const {
   buildWelcomeVerificationEmail,
@@ -626,23 +644,13 @@ const verifyAccessToken = async (req, res) => {
       });
     }
 
-    if (user.group_account_id && decoded.iat) {
-      try {
-        const gaRes = await pool.query(
-          `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
-           FROM group_accounts ga WHERE ga.id = $1`,
-          [user.group_account_id]
-        );
-        const validAfter = gaRes.rows[0]?.tokens_valid_after;
-        if (validAfter && decoded.iat * 1000 < new Date(validAfter).getTime()) {
-          return res.status(200).json({
-            success: true,
-            valid: false,
-            reason: 'revoked',
-            message: 'Session has been logged out across all apps'
-          });
-        }
-      } catch (_) {}
+    if (await isGroupTokenRevoked(user.group_account_id, decoded.iat)) {
+      return res.status(200).json({
+        success: true,
+        valid: false,
+        reason: 'revoked',
+        message: 'Session has been logged out across all apps'
+      });
     }
     // console.log    console.log('Token true');
 
@@ -1385,7 +1393,7 @@ const getUserProfile = async (req, res) => {
 
     // Get user info
     const result = await pool.query(
-      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra, mfa_enabled FROM users WHERE id = $1 AND app_id = $2',
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra, mfa_enabled, to_jsonb(users)->>\'group_account_id\' AS group_account_id FROM users WHERE id = $1 AND app_id = $2',
       [decoded.userId, req.devApp.id]
     );
 
@@ -1394,6 +1402,14 @@ const getUserProfile = async (req, res) => {
         success: false,
         error: 'User not found',
         message: 'User does not exist'
+      });
+    }
+
+    if (await isGroupTokenRevoked(result.rows[0].group_account_id, decoded.iat)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Session revoked',
+        message: 'Session has been logged out across all apps'
       });
     }
 
@@ -4676,9 +4692,9 @@ const refreshUserToken = async (req, res) => {
       });
     }
 
-    // Fetch user and check blocked
+    // Fetch user and check blocked / group-wide session revocation
     const userRes = await pool.query(
-      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, extra FROM users WHERE id = $1 AND app_id = $2',
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, extra, to_jsonb(users)->>\'group_account_id\' AS group_account_id FROM users WHERE id = $1 AND app_id = $2',
       [decoded.userId, app.id]
     );
 
@@ -4696,6 +4712,14 @@ const refreshUserToken = async (req, res) => {
         success: false,
         error: 'Account blocked',
         message: 'User account is blocked'
+      });
+    }
+
+    if (await isGroupTokenRevoked(user.group_account_id, decoded.iat)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Session revoked',
+        message: 'Session has been logged out across all apps'
       });
     }
 

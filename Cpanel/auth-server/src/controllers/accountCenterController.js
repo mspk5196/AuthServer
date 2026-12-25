@@ -62,8 +62,8 @@ const authenticateEndUser = async (req, res) => {
     return null;
   }
 
-  // Enforce global logout (tokens_valid_after) on unified group accounts
-  if (user.group_account_id && decoded.iat) {
+  // Enforce global app logout (tokens_valid_after) ONLY for app-scoped tokens, never for Account Center's own session
+  if (user.group_account_id && decoded.iat && decoded.sessionScope !== 'account_center') {
     try {
       const gaValidRes = await pool.query(
         `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
@@ -71,7 +71,7 @@ const authenticateEndUser = async (req, res) => {
         [user.group_account_id]
       );
       const validAfter = gaValidRes.rows[0]?.tokens_valid_after;
-      if (validAfter && decoded.iat * 1000 < new Date(validAfter).getTime()) {
+      if (validAfter && decoded.iat * 1000 + 999 < new Date(validAfter).getTime()) {
         res.status(401).json({ success: false, message: 'Session has been revoked. Please sign in again.' });
         return null;
       }
@@ -970,16 +970,33 @@ const publicAccountCenterLogin = async (req, res) => {
       req,
     });
 
+    const accessExpiry = process.env.ACCOUNT_CENTER_JWT_EXPIRE || process.env.JWT_EXPIRE || '15m';
+    const refreshExpiry = process.env.ACCOUNT_CENTER_REFRESH_EXPIRE || process.env.JWT_REFRESH_EXPIRE || '7d';
+
+    const basePayload = {
+      userId: membership.id,
+      appId: primaryApp.id,
+      email: membership.email,
+      groupAccountId: ga.id,
+      sessionScope: 'account_center',
+    };
+
     const token = jwt.sign(
-      { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
+      { ...basePayload, jti: crypto.randomUUID() },
       process.env.JWT_SECRET,
-      { expiresIn: 3600 }
+      { expiresIn: accessExpiry }
+    );
+    const refreshToken = jwt.sign(
+      { ...basePayload, tokenType: 'account_center_refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshExpiry }
     );
 
     res.json({
       success: true,
       data: {
         access_token: token,
+        refresh_token: refreshToken,
         api_key: primaryApp.api_key,
         user: {
           id: membership.id,
@@ -1196,16 +1213,33 @@ const publicAccountCenterGoogleLogin = async (req, res) => {
       req,
     });
 
+    const accessExpiry = process.env.ACCOUNT_CENTER_JWT_EXPIRE || process.env.JWT_EXPIRE || '15m';
+    const refreshExpiry = process.env.ACCOUNT_CENTER_REFRESH_EXPIRE || process.env.JWT_REFRESH_EXPIRE || '7d';
+
+    const basePayload = {
+      userId: membership.id,
+      appId: primaryApp.id,
+      email: membership.email,
+      groupAccountId: ga.id,
+      sessionScope: 'account_center',
+    };
+
     const token = jwt.sign(
-      { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
+      { ...basePayload, jti: crypto.randomUUID() },
       process.env.JWT_SECRET,
-      { expiresIn: 3600 }
+      { expiresIn: accessExpiry }
+    );
+    const refreshToken = jwt.sign(
+      { ...basePayload, tokenType: 'account_center_refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshExpiry }
     );
 
     res.json({
       success: true,
       data: {
         access_token: token,
+        refresh_token: refreshToken,
         api_key: primaryApp.api_key,
         user: {
           id: membership.id,
@@ -1265,16 +1299,32 @@ const verifyAccountCenterMFA = async (req, res) => {
       req,
     });
 
+    const accessExpiry = process.env.ACCOUNT_CENTER_JWT_EXPIRE || process.env.JWT_EXPIRE || '15m';
+    const refreshExpiry = process.env.ACCOUNT_CENTER_REFRESH_EXPIRE || process.env.JWT_REFRESH_EXPIRE || '7d';
+    const basePayload = {
+      userId: decoded.userId,
+      appId: decoded.appId,
+      email: gaRow.email,
+      groupAccountId: gaRow.id,
+      sessionScope: 'account_center',
+    };
+
     const token = jwt.sign(
-      { userId: decoded.userId, appId: decoded.appId, email: gaRow.email, groupAccountId: gaRow.id },
+      { ...basePayload, jti: crypto.randomUUID() },
       process.env.JWT_SECRET,
-      { expiresIn: 3600 }
+      { expiresIn: accessExpiry }
+    );
+    const refreshToken = jwt.sign(
+      { ...basePayload, tokenType: 'account_center_refresh', jti: crypto.randomUUID() },
+      process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
+      { expiresIn: refreshExpiry }
     );
 
     res.json({
       success: true,
       data: {
         access_token: token,
+        refresh_token: refreshToken,
         api_key: appRow.api_key,
         user: {
           id: decoded.userId,
@@ -1290,11 +1340,66 @@ const verifyAccountCenterMFA = async (req, res) => {
   }
 };
 
+/**
+ * Refresh Hosted Account Center 15m access token using its 7d refresh token.
+ * POST /account-center/public/refresh
+ */
+const refreshAccountCenterSession = async (req, res) => {
+  try {
+    const { refresh_token } = req.body || {};
+    if (!refresh_token) {
+      return res.status(400).json({ success: false, message: 'refresh_token is required' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(refresh_token, process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET);
+    } catch (_) {
+      return res.status(401).json({ success: false, message: 'Session expired. Please sign in again.' });
+    }
+
+    if (decoded.tokenType !== 'account_center_refresh' || !decoded.userId || !decoded.groupAccountId) {
+      return res.status(401).json({ success: false, message: 'Invalid refresh token' });
+    }
+
+    const gaRes = await pool.query(
+      'SELECT id, email, is_blocked FROM group_accounts WHERE id = $1',
+      [decoded.groupAccountId]
+    );
+    if (gaRes.rows.length === 0 || gaRes.rows[0].is_blocked) {
+      return res.status(403).json({ success: false, message: 'Account not found or blocked' });
+    }
+
+    const accessExpiry = process.env.ACCOUNT_CENTER_JWT_EXPIRE || process.env.JWT_EXPIRE || '15m';
+    const newAccessToken = jwt.sign(
+      {
+        userId: decoded.userId,
+        appId: decoded.appId,
+        email: gaRes.rows[0].email,
+        groupAccountId: decoded.groupAccountId,
+        sessionScope: 'account_center',
+        jti: crypto.randomUUID(),
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: accessExpiry }
+    );
+
+    res.json({
+      success: true,
+      data: { access_token: newAccessToken },
+    });
+  } catch (err) {
+    console.error('refreshAccountCenterSession error:', err);
+    res.status(500).json({ success: false, message: 'Failed to refresh session' });
+  }
+};
+
 module.exports = {
   getPublicAccountCenterConfig,
   publicAccountCenterLogin,
   publicAccountCenterGoogleLogin,
   verifyAccountCenterMFA,
+  refreshAccountCenterSession,
   allowTlsDomain,
   createSsoTicket,
   redeemSsoTicket,

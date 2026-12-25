@@ -25,6 +25,7 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [activeTab, setActiveTab] = useState('profile');
   const [accessToken, setAccessToken] = useState(() => sessionStorage.getItem('ac_access_token') || '');
+  const [refreshToken, setRefreshToken] = useState(() => sessionStorage.getItem('ac_refresh_token') || '');
   const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('ac_api_key') || '');
   const [overview, setOverview] = useState(null);
 
@@ -137,6 +138,10 @@ export default function App() {
               return;
             }
             sessionStorage.setItem('ac_access_token', data.data.access_token);
+            if (data.data.refresh_token) {
+              sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+              setRefreshToken(data.data.refresh_token);
+            }
             sessionStorage.setItem('ac_api_key', data.data.api_key);
             setAccessToken(data.data.access_token);
             setApiKey(data.data.api_key);
@@ -199,9 +204,33 @@ export default function App() {
   const loadOverview = async () => {
     setError('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
+      let res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
         headers: authHeaders(),
       });
+      if (res.status === 401 && refreshToken) {
+        const refRes = await fetch(`${API_BASE}/api/v1/account-center/public/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        const refData = await refRes.json();
+        if (refRes.ok && refData.success && refData.data?.access_token) {
+          sessionStorage.setItem('ac_access_token', refData.data.access_token);
+          setAccessToken(refData.data.access_token);
+          res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${refData.data.access_token}`,
+            },
+          });
+        } else {
+          sessionStorage.removeItem('ac_access_token');
+          sessionStorage.removeItem('ac_refresh_token');
+          setAccessToken('');
+          setRefreshToken('');
+          setOverview(null);
+        }
+      }
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Session expired');
@@ -239,6 +268,10 @@ export default function App() {
         return;
       }
       sessionStorage.setItem('ac_access_token', data.data.access_token);
+      if (data.data.refresh_token) {
+        sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+        setRefreshToken(data.data.refresh_token);
+      }
       sessionStorage.setItem('ac_api_key', data.data.api_key);
       setAccessToken(data.data.access_token);
       setApiKey(data.data.api_key);
@@ -265,6 +298,10 @@ export default function App() {
       setMfaChallengeToken('');
       setMfaChallengeCode('');
       sessionStorage.setItem('ac_access_token', data.data.access_token);
+      if (data.data.refresh_token) {
+        sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+        setRefreshToken(data.data.refresh_token);
+      }
       sessionStorage.setItem('ac_api_key', data.data.api_key);
       setAccessToken(data.data.access_token);
       setApiKey(data.data.api_key);
@@ -352,11 +389,8 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Failed to sign out');
-      sessionStorage.removeItem('ac_access_token');
-      sessionStorage.removeItem('ac_api_key');
-      setAccessToken('');
-      setOverview(null);
-      setNotice(`Signed out of all apps (${data.data?.sessions_revoked || 0} sessions revoked).`);
+      setNotice(`Signed out of all connected apps (${data.data?.sessions_revoked || 0} app session(s) invalidated).`);
+      await loadOverview();
     } catch (err) {
       setError(err.message);
     }
@@ -469,7 +503,10 @@ export default function App() {
               className="ac-btn ac-btn-secondary"
               onClick={() => {
                 sessionStorage.removeItem('ac_access_token');
+                sessionStorage.removeItem('ac_refresh_token');
+                sessionStorage.removeItem('ac_api_key');
                 setAccessToken('');
+                setRefreshToken('');
                 setOverview(null);
               }}
             >

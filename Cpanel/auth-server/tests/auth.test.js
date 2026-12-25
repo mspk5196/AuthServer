@@ -1165,4 +1165,51 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(verifyRes.body.success, true);
     assert.ok(verifyRes.body.data.access_token);
   });
+
+  it('setupGroupAccountMFA puts secret in otpauth_uri and confirmGroupAccountMFA accepts its TOTP', async () => {
+    const jwt = require('jsonwebtoken');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { generateTOTP } = require('../src/utils/totp');
+
+    let savedPending = null;
+    const token = jwt.sign(
+      { userId: 'u-1', appId: 'app-1', email: 'mfa@example.com', groupAccountId: 'ga-1', sessionScope: 'account_center' },
+      process.env.JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('FROM users u') && sql.includes('da.group_id')) {
+        return { rows: [{ id: 'u-1', app_id: 'app-1', group_id: 'grp-1', group_account_id: 'ga-1', email: 'mfa@example.com', is_blocked: false }] };
+      }
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('INSERT INTO group_account_mfa')) {
+        savedPending = params[1];
+        return { rows: [] };
+      }
+      if (sql.includes('SELECT pending_secret FROM group_account_mfa')) {
+        return { rows: [{ pending_secret: savedPending }] };
+      }
+      return { rows: [] };
+    };
+
+    const setupRes = createMockRes();
+    await accountCenter.setupGroupAccountMFA({ headers: { authorization: `Bearer ${token}` } }, setupRes);
+    assert.equal(setupRes.statusCode, 200);
+    assert.ok(setupRes.body.data.otpauth_uri.includes(`secret=${setupRes.body.data.secret}`));
+
+    const confirmRes = createMockRes();
+    await accountCenter.confirmGroupAccountMFA(
+      {
+        headers: { authorization: `Bearer ${token}` },
+        body: { code: generateTOTP(setupRes.body.data.secret) },
+      },
+      confirmRes
+    );
+    assert.equal(confirmRes.statusCode, 200);
+    assert.equal(confirmRes.body.success, true);
+    assert.equal(confirmRes.body.data.backup_codes.length, 8);
+  });
 });

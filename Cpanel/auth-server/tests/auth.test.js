@@ -1172,6 +1172,7 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     const { generateTOTP } = require('../src/utils/totp');
 
     let savedPending = null;
+    let savedBackupCodesJson = null;
     const token = jwt.sign(
       { userId: 'u-1', appId: 'app-1', email: 'mfa@example.com', groupAccountId: 'ga-1', sessionScope: 'account_center' },
       process.env.JWT_SECRET,
@@ -1192,6 +1193,10 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
       if (sql.includes('SELECT pending_secret FROM group_account_mfa')) {
         return { rows: [{ pending_secret: savedPending }] };
       }
+      if (sql.includes('UPDATE group_account_mfa') && sql.includes('backup_codes = $2::jsonb')) {
+        savedBackupCodesJson = params[1];
+        return { rows: [] };
+      }
       return { rows: [] };
     };
 
@@ -1211,5 +1216,7 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(confirmRes.statusCode, 200);
     assert.equal(confirmRes.body.success, true);
     assert.equal(confirmRes.body.data.backup_codes.length, 8);
+    assert.ok(savedBackupCodesJson, 'Expected non-null backup_codes JSON');
+    assert.equal(JSON.parse(savedBackupCodesJson).length, 8);
   });
 });

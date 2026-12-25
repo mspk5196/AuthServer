@@ -126,6 +126,24 @@ const isGroupAccountMFAEnabled = async (groupAccount) => {
   return false;
 };
 
+const getExistingAppMFAApps = async (groupAccountId) => {
+  if (!groupAccountId) return [];
+  try {
+    const res = await pool.query(
+      `SELECT DISTINCT da.id AS app_id, da.app_name
+       FROM user_mfa_settings ums
+       JOIN users u ON ums.user_id = u.id
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE u.group_account_id = $1 AND ums.mfa_enabled = true
+       ORDER BY da.app_name ASC`,
+      [groupAccountId]
+    );
+    return res.rows;
+  } catch (_) {
+    return [];
+  }
+};
+
 const recordAccountCenterLogin = async ({ userId, appId, method, req }) => {
   try {
     await pool.query(
@@ -556,6 +574,8 @@ const getAccountCenterOverview = async (req, res) => {
         // Best-effort history lookup
       }
 
+      const appMfaApps = await getExistingAppMFAApps(user.group_account_id);
+
       return res.json({
         success: true,
         data: {
@@ -568,6 +588,7 @@ const getAccountCenterOverview = async (req, res) => {
           },
           profile,
           connected_apps: connectedAppsRes.rows,
+          app_mfa_apps: appMfaApps,
           active_sessions: activeSessions,
           recent_sessions: recentSessions,
         },
@@ -743,10 +764,20 @@ const setupGroupAccountMFA = async (req, res) => {
     const issuer = groupMeta?.name || req.devApp?.app_name || 'MSPK Auth';
     const otpauthUri = generateOtpAuthUri(issuer, user.email, secret);
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri);
+    const existingAppMfa = await getExistingAppMFAApps(user.group_account_id);
 
     res.json({
       success: true,
-      data: { secret, otpauth_uri: otpauthUri, qr_code: qrCodeDataUrl },
+      data: {
+        secret,
+        otpauth_uri: otpauthUri,
+        qr_code: qrCodeDataUrl,
+        existing_app_mfa_apps: existingAppMfa,
+        warning:
+          existingAppMfa.length > 0
+            ? `Confirming Group-Wide 2FA will replace existing per-app 2FA on: ${existingAppMfa.map((a) => a.app_name).join(', ')}.`
+            : null,
+      },
     });
   } catch (err) {
     console.error('setupGroupAccountMFA error:', err);
@@ -786,7 +817,7 @@ const confirmGroupAccountMFA = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid verification code' });
     }
 
-    const { plainCodes, hashedCodes } = await generateBackupCodes(8);
+    const { plainCodes, hashedRecords } = await generateBackupCodes(8);
 
     await pool.query(
       `UPDATE group_account_mfa
@@ -797,13 +828,25 @@ const confirmGroupAccountMFA = async (req, res) => {
            confirmed_at = NOW(),
            updated_at = NOW()
        WHERE group_account_id = $3`,
-      [pending, JSON.stringify(hashedCodes), user.group_account_id]
+      [pending, JSON.stringify(hashedRecords || []), user.group_account_id]
     );
 
     await pool.query(
       'UPDATE group_accounts SET mfa_enabled = true, updated_at = NOW() WHERE id = $1',
       [user.group_account_id]
     );
+    // Replace any per-app 2FA settings on linked apps with this unified group-wide 2FA
+    await pool.query(
+      `UPDATE user_mfa_settings ums
+       SET mfa_enabled = false,
+           secret_encrypted = NULL,
+           pending_secret = NULL,
+           backup_codes = '[]'::jsonb,
+           updated_at = NOW()
+       FROM users u
+       WHERE ums.user_id = u.id AND u.group_account_id = $1`,
+      [user.group_account_id]
+    ).catch(() => {});
     await mirrorGroupAccountToUsers(pool, user.group_account_id, { mfa_enabled: true });
 
     res.json({

@@ -5031,6 +5031,45 @@ const getUserMFAStatus = async (req, res) => {
  * POST /:apiKey/user/mfa/setup
  * Headers: Bearer <user_token>
  */
+/**
+ * Guard per-app MFA mutations when group-wide 2FA is active on a unified group_account.
+ */
+async function blockIfGroupWideMFAActive(userId, res) {
+  try {
+    const check = await pool.query(
+      `SELECT u.group_account_id,
+              COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode,
+              ga.mfa_enabled AS group_mfa_enabled,
+              gm.mfa_enabled AS gmfa_enabled
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       LEFT JOIN app_groups ag ON da.group_id = ag.id
+       LEFT JOIN group_accounts ga ON u.group_account_id = ga.id
+       LEFT JOIN group_account_mfa gm ON ga.id = gm.group_account_id
+       WHERE u.id = $1`,
+      [userId]
+    );
+    const row = check.rows[0];
+    if (
+      row &&
+      row.account_mode === 'unified_account' &&
+      row.group_account_id &&
+      (row.group_mfa_enabled === true || row.gmfa_enabled === true)
+    ) {
+      res.status(409).json({
+        success: false,
+        error: 'Managed by Account Center',
+        managed_by_account_center: true,
+        message: 'Group-wide 2FA is enabled for your account. Manage or disable 2FA from your Account Center instead.',
+      });
+      return true;
+    }
+  } catch (_) {
+    // Allow per-app fallback if migration 06 not applied
+  }
+  return false;
+}
+
 const setupUserMFA = async (req, res) => {
   try {
     const token = extractUserToken(req);
@@ -5041,6 +5080,8 @@ const setupUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     const userRes = await pool.query('SELECT id, email FROM users WHERE id = $1', [decoded.userId]);
     if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
@@ -5090,6 +5131,8 @@ const confirmUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     const { code } = req.body;
     if (!code) {
@@ -5152,6 +5195,8 @@ const regenerateUserBackupCodes = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
 
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
+
     const { code } = req.body;
     if (!code) {
       return res.status(400).json({ success: false, message: 'Two-factor authentication code is required' });
@@ -5199,6 +5244,8 @@ const disableUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     if (req.devApp.mfa_policy === 'enforced') {
       return res.status(400).json({

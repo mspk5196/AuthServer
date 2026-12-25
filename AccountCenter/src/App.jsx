@@ -397,6 +397,16 @@ export default function App() {
   };
 
   const handleSetupMFA = async () => {
+    if (Array.isArray(overview?.app_mfa_apps) && overview.app_mfa_apps.length > 0) {
+      const appNames = overview.app_mfa_apps.map((a) => a.app_name).join(', ');
+      if (
+        !window.confirm(
+          `You currently have per-app 2FA enabled on: ${appNames}. Setting up Group-Wide 2FA will replace those per-app 2FA secrets across all connected apps. Continue?`
+        )
+      ) {
+        return;
+      }
+    }
     setError('');
     setNotice('');
     try {
@@ -765,6 +775,15 @@ export default function App() {
                         {overview.profile?.mfa_enabled ? 'Enabled' : 'Disabled'}
                       </span>
                     </div>
+
+                    {!overview.profile?.mfa_enabled &&
+                    Array.isArray(overview.app_mfa_apps) &&
+                    overview.app_mfa_apps.length > 0 ? (
+                      <div className="ac-alert ac-alert-banner" style={{ marginBottom: 12 }}>
+                        Per-app 2FA is currently active on{' '}
+                        <strong>{overview.app_mfa_apps.map((a) => a.app_name).join(', ')}</strong>. Enabling Group-Wide 2FA will replace it across all connected apps.
+                      </div>
+                    ) : null}
 
                     {overview.mode !== 'unified_account' ? (
                       <p style={{ fontSize: 12, color: 'var(--ac-muted)' }}>

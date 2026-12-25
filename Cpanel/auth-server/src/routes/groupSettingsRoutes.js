@@ -15,6 +15,7 @@ const {
   detectCommonModeConflicts,
   enableCommonMode,
   disableCommonMode,
+  getUnifiedMigrationPreview,
   migrateGroupToUnifiedAccounts,
   setGroupAccountMode,
   updateAccountCenterBranding,
@@ -31,6 +32,7 @@ router.get('/:groupId', getGroupSettings);
 router.put('/:groupId', updateGroupSettings);
 
 // Meta-style Unified Account Manager & Account Center white-label config
+router.get('/:groupId/unified-migration-preview', getUnifiedMigrationPreview);
 router.put('/:groupId/account-mode', setGroupAccountMode);
 router.post('/:groupId/migrate-unified-accounts', migrateGroupToUnifiedAccounts);
 router.put('/:groupId/account-center-branding', updateAccountCenterBranding);

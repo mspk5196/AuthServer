@@ -967,4 +967,69 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(res.body.data.users_linked, 2);
     assert.ok(executed.some((q) => q.sql.includes("account_mode = 'unified_account'")));
   });
+
+  it('getGroupSettings masks OAuth client secrets and returns unique_accounts count', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups g')) {
+        return {
+          rows: [{
+            id: 'grp-1',
+            name: 'Suite',
+            account_mode: 'unified_account',
+            has_common_google_secret: true,
+            total_users: '6',
+            blocked_users_count: 0,
+          }],
+        };
+      }
+      if (sql.includes('FROM group_accounts WHERE group_id = $1')) {
+        return { rows: [{ cnt: 2, blocked: 1 }] };
+      }
+      if (sql.includes('FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', app_name: 'App One', has_google_secret: true }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await groupSettings.getGroupSettings(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.group.unique_accounts, 2);
+    assert.equal(res.body.data.group.blocked_users_count, 1);
+    assert.equal(res.body.data.group.has_common_google_secret, true);
+    assert.equal(res.body.data.group.common_google_client_secret, undefined);
+    assert.equal(res.body.data.apps[0].google_client_secret, undefined);
+    assert.equal(res.body.data.apps[0].has_google_secret, true);
+  });
+
+  it('blockUserFromGroup in unified mode blocks group_account and revokes refresh tokens', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const queries = [];
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('FROM app_groups WHERE id = $1')) {
+        return { rows: [{ id: 'grp-1' }] };
+      }
+      if (sql.includes('UNION') && sql.includes('FROM group_accounts')) {
+        return { rows: [{ id: 'ga-9' }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await groupSettings.blockUserFromGroup(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1', userId: 'ga-9' }, body: { reason: 'Abuse' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.ok(queries.some((q) => q.sql.includes('UPDATE group_accounts SET is_blocked = true')));
+    assert.ok(queries.some((q) => q.sql.includes('DELETE FROM user_refresh_tokens urt')));
+  });
 });

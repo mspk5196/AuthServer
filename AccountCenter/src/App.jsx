@@ -33,6 +33,16 @@ export default function App() {
   const [usernameInput, setUsernameInput] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // Direct sign-in state
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  // Change password state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
+
   // MFA setup state
   const [mfaSetup, setMfaSetup] = useState(null);
   const [mfaCode, setMfaCode] = useState('');
@@ -133,6 +143,62 @@ export default function App() {
       setUsernameInput(data.data.profile?.username || '');
     } catch (err) {
       setError(err.message || 'Failed to load account overview');
+    }
+  };
+
+  const handleDirectLogin = async (e) => {
+    e.preventDefault();
+    setLoggingIn(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/public/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slug: slug || undefined,
+          host: window.location.hostname,
+          email: loginEmail,
+          password: loginPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.message || 'Sign-in failed');
+      sessionStorage.setItem('ac_access_token', data.data.access_token);
+      sessionStorage.setItem('ac_api_key', data.data.api_key);
+      setAccessToken(data.data.access_token);
+      setApiKey(data.data.api_key);
+      setLoginPassword('');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    setChangingPassword(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/security/change-password`,
+        {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to change password');
+      setCurrentPassword('');
+      setNewPassword('');
+      setNotice(data.message || 'Password updated');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setChangingPassword(false);
     }
   };
 
@@ -326,11 +392,38 @@ export default function App() {
             ) : null}
             {error ? <div className="ac-alert ac-alert-error">{error}</div> : null}
             {notice ? <div className="ac-alert ac-alert-success">{notice}</div> : null}
-            <p style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
-              Developer tip: Redirect signed-in users to{' '}
-              <code>{`${window.location.origin}${window.location.pathname}#token=<ACCESS_TOKEN>&api_key=<APP_API_KEY>`}</code>{' '}
-              so credentials stay in the URL fragment and never hit server logs.
-            </p>
+            {config.account_mode === 'unified_account' ? (
+              <form onSubmit={handleDirectLogin} style={{ marginTop: 14 }}>
+                <div style={{ marginBottom: 12 }}>
+                  <label className="ac-label">Email or Username</label>
+                  <input
+                    className="ac-input"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    required
+                  />
+                </div>
+                <div style={{ marginBottom: 16 }}>
+                  <label className="ac-label">Password</label>
+                  <input
+                    className="ac-input"
+                    type="password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter password"
+                    required
+                  />
+                </div>
+                <button type="submit" className="ac-btn" style={{ width: '100%' }} disabled={loggingIn}>
+                  {loggingIn ? 'Signing in...' : `Sign in to ${displayName}`}
+                </button>
+              </form>
+            ) : (
+              <p style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
+                This group uses Per-App mode. Open Account Center from a signed-in app or enable Unified Group Account mode in CPanel.
+              </p>
+            )}
           </div>
         </main>
       ) : (
@@ -434,6 +527,38 @@ export default function App() {
             {activeTab === 'security' ? (
               <div>
                 <h3 style={{ marginTop: 0 }}>Password & Security</h3>
+
+                {sections.password_change !== false ? (
+                  <form
+                    onSubmit={handleChangePassword}
+                    style={{ marginBottom: 24, paddingBottom: 20, borderBottom: '1px solid var(--ac-border)' }}
+                  >
+                    <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>Change Password</div>
+                    <p style={{ fontSize: 12, color: 'var(--ac-muted)', marginTop: 0 }}>
+                      Updates your password across every connected app in {displayName}.
+                    </p>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10, marginBottom: 12 }}>
+                      <input
+                        className="ac-input"
+                        type="password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        placeholder="Current password"
+                      />
+                      <input
+                        className="ac-input"
+                        type="password"
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="New password (min 6 chars)"
+                        required
+                      />
+                    </div>
+                    <button type="submit" className="ac-btn" disabled={changingPassword}>
+                      {changingPassword ? 'Updating...' : 'Update Password'}
+                    </button>
+                  </form>
+                ) : null}
 
                 {sections.mfa !== false ? (
                   <div style={{ marginBottom: 24, paddingBottom: 20, borderBottom: '1px solid var(--ac-border)' }}>

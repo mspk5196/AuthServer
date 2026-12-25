@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const QRCode = require('qrcode');
 const pool = require('../config/db');
@@ -717,8 +718,177 @@ const disableGroupAccountMFA = async (req, res) => {
   }
 };
 
+/**
+ * Direct end-user sign-in for the Hosted Account Center container.
+ * Uses slug/host resolution + group_accounts credentials so NO API secret is ever sent to the browser.
+ * POST /account-center/public/login
+ */
+const publicAccountCenterLogin = async (req, res) => {
+  try {
+    const { slug, host, email, password } = req.body || {};
+    if (!email || !password) {
+      return res.status(400).json({ success: false, message: 'Email and password are required' });
+    }
+
+    const rawSlug = typeof slug === 'string' ? slug.trim().toLowerCase() : '';
+    const forwardedHost = req.headers['x-forwarded-host'] || host || '';
+    const normalizedHost = normalizeDomain(String(forwardedHost).split(',')[0]);
+
+    let groupRes = { rows: [] };
+    if (rawSlug) {
+      groupRes = await pool.query(
+        `SELECT ag.id, ag.name, ag.public_api_key,
+                COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode
+         FROM app_groups ag
+         WHERE LOWER(to_jsonb(ag)->>'group_slug') = $1 OR ag.public_api_key = $2
+         LIMIT 1`,
+        [rawSlug, String(slug || '').trim()]
+      );
+    } else if (normalizedHost) {
+      groupRes = await pool.query(
+        `SELECT ag.id, ag.name, ag.public_api_key,
+                COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode
+         FROM app_groups ag
+         WHERE LOWER(to_jsonb(ag)->>'custom_account_domain') = $1
+           AND COALESCE(to_jsonb(ag)->>'custom_domain_status', 'none') = 'verified'
+         LIMIT 1`,
+        [normalizedHost]
+      );
+    } else {
+      return res.status(400).json({ success: false, message: 'slug or host is required' });
+    }
+
+    if (groupRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Account Center not found' });
+    }
+    const group = groupRes.rows[0];
+    if (group.account_mode !== 'unified_account') {
+      return res.status(400).json({
+        success: false,
+        message: 'Direct Account Center sign-in requires Unified Group Account mode',
+      });
+    }
+
+    const appRes = await pool.query(
+      'SELECT id, api_key, app_name FROM dev_apps WHERE group_id = $1 ORDER BY created_at ASC LIMIT 1',
+      [group.id]
+    );
+    if (appRes.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'No apps are configured in this group yet' });
+    }
+    const primaryApp = appRes.rows[0];
+
+    const identifier = String(email).trim().toLowerCase();
+    const gaRes = await pool.query(
+      `SELECT * FROM group_accounts
+       WHERE group_id = $1 AND (LOWER(email) = $2 OR LOWER(username) = $2)
+       LIMIT 1`,
+      [group.id, identifier]
+    );
+    if (gaRes.rows.length === 0) {
+      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+    }
+
+    const ga = gaRes.rows[0];
+    if (ga.is_blocked) {
+      return res.status(403).json({ success: false, message: 'Your group account has been blocked' });
+    }
+    if (!ga.password_hash) {
+      return res.status(403).json({ success: false, message: 'Please sign in using Google or set a password first' });
+    }
+
+    const valid = await bcrypt.compare(String(password), ga.password_hash);
+    if (!valid) {
+      return res.status(401).json({ success: false, message: 'Invalid email or password' });
+    }
+
+    const membership = await ensureAppMembership(pool, {
+      appId: primaryApp.id,
+      groupId: group.id,
+      groupAccount: ga,
+    });
+
+    const token = jwt.sign(
+      { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
+      process.env.JWT_SECRET,
+      { expiresIn: 3600 }
+    );
+
+    res.json({
+      success: true,
+      data: {
+        access_token: token,
+        api_key: primaryApp.api_key,
+        user: {
+          id: membership.id,
+          group_account_id: ga.id,
+          email: ga.email,
+          name: ga.name,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('publicAccountCenterLogin error:', err);
+    res.status(500).json({ success: false, message: 'Sign-in failed' });
+  }
+};
+
+/**
+ * Change unified account password from Account Center.
+ * POST /:apiKey/account-center/security/change-password
+ */
+const changeAccountCenterPassword = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    const { current_password, new_password } = req.body || {};
+
+    if (!new_password || String(new_password).trim().length < 6) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 6 characters' });
+    }
+
+    let currentHash = user.password_hash;
+    if (user.group_account_id) {
+      const gaRes = await pool.query('SELECT password_hash FROM group_accounts WHERE id = $1', [user.group_account_id]);
+      if (gaRes.rows.length > 0) currentHash = gaRes.rows[0].password_hash;
+    }
+
+    if (currentHash) {
+      if (!current_password) {
+        return res.status(400).json({ success: false, message: 'Current password is required' });
+      }
+      const ok = await bcrypt.compare(String(current_password), currentHash);
+      if (!ok) {
+        return res.status(401).json({ success: false, message: 'Current password is incorrect' });
+      }
+    }
+
+    const newHash = await bcrypt.hash(String(new_password).trim(), await bcrypt.genSalt(10));
+
+    if (user.group_account_id) {
+      await pool.query(
+        'UPDATE group_accounts SET password_hash = $1, updated_at = NOW() WHERE id = $2',
+        [newHash, user.group_account_id]
+      );
+      await mirrorGroupAccountToUsers(pool, user.group_account_id, { password_hash: newHash });
+    } else {
+      await pool.query(
+        'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
+        [newHash, user.id]
+      );
+    }
+
+    res.json({ success: true, message: 'Password updated across all connected apps' });
+  } catch (err) {
+    console.error('changeAccountCenterPassword error:', err);
+    res.status(500).json({ success: false, message: 'Failed to change password' });
+  }
+};
+
 module.exports = {
   getPublicAccountCenterConfig,
+  publicAccountCenterLogin,
   allowTlsDomain,
   createSsoTicket,
   redeemSsoTicket,
@@ -726,6 +896,7 @@ module.exports = {
   getAccountCenterOverview,
   updateAccountCenterProfile,
   unlinkAppFromAccountCenter,
+  changeAccountCenterPassword,
   setupGroupAccountMFA,
   confirmGroupAccountMFA,
   disableGroupAccountMFA,

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Globe, Palette, CheckCircle2, AlertCircle, Trash2, ShieldCheck, ExternalLink, RefreshCw } from 'lucide-react';
+import { Globe, Palette, CheckCircle2, AlertCircle, Trash2, ExternalLink } from 'lucide-react';
 import { api } from '../../../services/api';
 
 const DEFAULT_BRANDING = {
@@ -35,7 +35,6 @@ const DEFAULT_BRANDING = {
 
 export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
   const existingBranding = group?.account_center_branding || {};
-  const [accountMode, setAccountMode] = useState(group?.account_mode || 'per_app');
   const [groupSlug, setGroupSlug] = useState(group?.group_slug || '');
   const [branding, setBranding] = useState({
     ...DEFAULT_BRANDING,
@@ -48,7 +47,6 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
   const [dnsRecords, setDnsRecords] = useState([]);
 
   const [saving, setSaving] = useState(false);
-  const [migrating, setMigrating] = useState(false);
   const [domainBusy, setDomainBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -60,32 +58,6 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
     setError('');
     setMessage(msg);
     setTimeout(() => setMessage(''), 4000);
-  };
-
-  const handleAccountModeChange = async (mode) => {
-    if (mode === 'unified_account') {
-      const ok = window.confirm(
-        'Migrate all existing users in this group into canonical group_accounts (Meta-style Unified Account Manager)?'
-      );
-      if (!ok) return;
-    }
-    setMigrating(true);
-    setError('');
-    try {
-      const resp = await api.put(`/group-settings/${groupId}/account-mode`, { account_mode: mode }, token);
-      if (!resp.success) throw new Error(resp.message || 'Failed to switch account mode');
-      setAccountMode(mode);
-      showNotice(
-        mode === 'unified_account'
-          ? `Unified mode enabled (${resp.data?.group_accounts_created ?? 0} accounts created, ${resp.data?.users_linked ?? 0} linked).`
-          : 'Switched back to per-app account mode.'
-      );
-      if (onRefresh) await onRefresh();
-    } catch (err) {
-      setError(err.message || 'Failed to update account mode');
-    } finally {
-      setMigrating(false);
-    }
   };
 
   const handleSaveBranding = async (e) => {
@@ -189,78 +161,20 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
         </div>
       )}
 
-      {/* 1. Unified Account Mode */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div>
-            <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-              <ShieldCheck className="w-5 h-5 text-indigo-600" />
-              Account Mode (Meta-Style Unified Account)
-            </h3>
-            <p className="text-xs text-slate-500 mt-1">
-              Choose whether member apps keep separate accounts or share one canonical <code>group_accounts</code> identity with shared 2FA and cross-app SSO.
-            </p>
-          </div>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-bold shrink-0 ${
-              accountMode === 'unified_account'
-                ? 'bg-emerald-100 text-emerald-800'
-                : 'bg-slate-100 text-slate-700'
-            }`}
-          >
-            {accountMode === 'unified_account' ? 'Unified Account Active' : 'Per-App Mode'}
-          </span>
+      {/* 1. Hosted Account Center URL */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="text-xs">
+          <div className="font-semibold text-slate-900 mb-0.5">Default Hosted Account Center URL</div>
+          <code className="font-mono text-indigo-700 font-semibold">{previewUrl}</code>
         </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <button
-            type="button"
-            disabled={migrating}
-            onClick={() => handleAccountModeChange('per_app')}
-            className={`text-left p-4 rounded-xl border transition-all ${
-              accountMode === 'per_app'
-                ? 'border-indigo-500 bg-indigo-50/50 ring-1 ring-indigo-500'
-                : 'border-slate-200 bg-slate-50 hover:bg-slate-100'
-            }`}
-          >
-            <div className="font-bold text-sm text-slate-900">Per-App Accounts (Legacy)</div>
-            <p className="text-xs text-slate-600 mt-1">Each app manages its own user rows with optional field-level sync.</p>
-          </button>
-
-          <button
-            type="button"
-            disabled={migrating}
-            onClick={() => handleAccountModeChange('unified_account')}
-            className={`text-left p-4 rounded-xl border transition-all ${
-              accountMode === 'unified_account'
-                ? 'border-indigo-500 bg-indigo-50/50 ring-1 ring-indigo-500'
-                : 'border-slate-200 bg-slate-50 hover:bg-slate-100'
-            }`}
-          >
-            <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
-              Unified Group Account
-              {migrating && <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600" />}
-            </div>
-            <p className="text-xs text-slate-600 mt-1">
-              Single credentials, shared 2FA, global logout, and cross-app SSO across all apps in this group.
-            </p>
-          </button>
-        </div>
-
-        <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <span className="text-slate-500">Default Hosted Account Center URL: </span>
-            <code className="font-mono text-indigo-700 font-semibold">{previewUrl}</code>
-          </div>
-          <a
-            href={previewUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 text-indigo-600 font-semibold hover:underline"
-          >
-            Open <ExternalLink className="w-3.5 h-3.5" />
-          </a>
-        </div>
+        <a
+          href={previewUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold"
+        >
+          Open Portal <ExternalLink className="w-3.5 h-3.5" />
+        </a>
       </div>
 
       {/* 2. Structured Theme & Branding Customizer */}

@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const dns = require('dns').promises;
+const bcrypt = require('bcryptjs');
 const pool = require('../config/db');
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const { buildCommonPasswordEmail } = require('../templates/emailTemplates');
@@ -7,6 +8,10 @@ const {
   sanitizeBrandingConfig,
   normalizeDomain,
   generateGroupSlug,
+  getGroupMeta,
+  isUnifiedGroup,
+  findOrCreateGroupAccount,
+  mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
 
 const COMMON_FIELD_COLUMNS = {
@@ -25,10 +30,33 @@ const getGroupSettings = async (req, res) => {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
 
-    // Verify group ownership
+    // Verify group ownership and explicitly project columns (never leak OAuth client secrets)
     const groupResult = await pool.query(`
       SELECT 
-        g.*,
+        g.id,
+        g.developer_id,
+        g.name,
+        g.public_api_key,
+        g.google_client_id,
+        g.created_at,
+        g.updated_at,
+        g.common_extra_fields,
+        g.use_common_extra_fields,
+        g.use_common_google_oauth,
+        g.common_google_client_id,
+        (g.common_google_client_secret IS NOT NULL AND g.common_google_client_secret <> '') AS has_common_google_secret,
+        COALESCE(to_jsonb(g)->>'use_common_email', 'false')::boolean AS use_common_email,
+        g.use_common_username,
+        g.use_common_name,
+        g.use_common_password,
+        g.use_common_extra_fields_data,
+        COALESCE(g.mfa_policy, 'optional') AS mfa_policy,
+        COALESCE(to_jsonb(g)->>'account_mode', 'per_app') AS account_mode,
+        to_jsonb(g)->>'group_slug' AS group_slug,
+        COALESCE(to_jsonb(g)->'account_center_branding', '{}'::jsonb) AS account_center_branding,
+        to_jsonb(g)->>'custom_account_domain' AS custom_account_domain,
+        COALESCE(to_jsonb(g)->>'custom_domain_status', 'none') AS custom_domain_status,
+        to_jsonb(g)->>'custom_domain_verified_at' AS custom_domain_verified_at,
         COUNT(DISTINCT da.id) as app_count,
         COUNT(DISTINCT u.id) as total_users,
         COALESCE(gbu_count.blocked_count, 0) as blocked_users_count
@@ -53,13 +81,29 @@ const getGroupSettings = async (req, res) => {
 
     const group = groupResult.rows[0];
 
-    // Get apps in this group with their OAuth settings
+    // Compute accurate unique account count in unified mode
+    let uniqueAccounts = parseInt(group.total_users || 0, 10);
+    if (group.account_mode === 'unified_account') {
+      try {
+        const gaCount = await pool.query(
+          'SELECT COUNT(*)::int AS cnt, COUNT(*) FILTER (WHERE is_blocked = true)::int AS blocked FROM group_accounts WHERE group_id = $1',
+          [groupId]
+        );
+        uniqueAccounts = gaCount.rows[0]?.cnt ?? 0;
+        group.blocked_users_count = gaCount.rows[0]?.blocked ?? group.blocked_users_count;
+      } catch (_) {
+        // Fallback if migration 06 not yet applied
+      }
+    }
+    group.unique_accounts = uniqueAccounts;
+
+    // Get apps in this group with masked OAuth secret status
     const appsResult = await pool.query(`
       SELECT 
         id, 
         app_name, 
         google_client_id, 
-        google_client_secret,
+        (google_client_secret IS NOT NULL AND google_client_secret <> '') AS has_google_secret,
         allow_google_signin,
         extra_fields
       FROM dev_apps
@@ -126,7 +170,7 @@ const updateGroupSettings = async (req, res) => {
       values.push(common_google_client_id);
     }
 
-    if (common_google_client_secret !== undefined) {
+    if (common_google_client_secret !== undefined && String(common_google_client_secret).trim() !== '') {
       updates.push(`common_google_client_secret = $${paramCount++}`);
       values.push(common_google_client_secret);
     }
@@ -417,6 +461,92 @@ const getGroupUsersWithStatus = async (req, res) => {
       paramIndex++;
     }
 
+    // In unified_account mode, return 1 canonical row per group_accounts identity
+    const groupMeta = await getGroupMeta(groupId).catch(() => null);
+    if (isUnifiedGroup(groupMeta)) {
+      const uFilters = [];
+      const uParams = [groupId, searchPattern];
+      let uIdx = 3;
+
+      if (req.query.email) {
+        uFilters.push(`ga.email ILIKE $${uIdx++}`);
+        uParams.push(`%${req.query.email}%`);
+      }
+      if (req.query.name) {
+        uFilters.push(`ga.name ILIKE $${uIdx++}`);
+        uParams.push(`%${req.query.name}%`);
+      }
+      if (req.query.loginMethod === 'google') {
+        uFilters.push(`ga.google_id IS NOT NULL`);
+      } else if (req.query.loginMethod === 'email') {
+        uFilters.push(`ga.google_id IS NULL`);
+      }
+      if (req.query.status === 'active') {
+        uFilters.push(`ga.is_blocked = false`);
+      } else if (req.query.status === 'blocked') {
+        uFilters.push(`ga.is_blocked = true`);
+      } else if (req.query.status === 'verified') {
+        uFilters.push(`ga.email_verified = true`);
+      } else if (req.query.status === 'unverified') {
+        uFilters.push(`ga.email_verified = false`);
+      }
+
+      const uFilterClause = uFilters.length > 0 ? `AND ${uFilters.join(' AND ')}` : '';
+      const countParamsUnified = [...uParams];
+      uParams.push(limit, offset);
+
+      const unifiedRes = await pool.query(`
+        SELECT
+          ga.id,
+          ga.id AS group_account_id,
+          ga.email,
+          ga.name,
+          ga.username,
+          ga.email_verified,
+          ga.is_blocked AS group_blocked,
+          ga.is_blocked AS app_blocked,
+          ga.blocked_reason AS block_reason,
+          ga.mfa_enabled,
+          ga.google_id,
+          ga.extra,
+          ga.created_at,
+          MAX(u.last_login) AS last_login,
+          COALESCE(ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) FILTER (WHERE da.app_name IS NOT NULL), '{}') AS connected_apps,
+          COALESCE(ARRAY_AGG(DISTINCT u.id) FILTER (WHERE u.id IS NOT NULL), '{}') AS linked_user_ids,
+          CASE WHEN ga.google_id IS NOT NULL THEN 'google' ELSE 'email' END AS login_method
+        FROM group_accounts ga
+        LEFT JOIN users u ON u.group_account_id = ga.id
+        LEFT JOIN dev_apps da ON u.app_id = da.id
+        WHERE ga.group_id = $1
+          AND (ga.email ILIKE $2 OR ga.name ILIKE $2 OR ga.username ILIKE $2)
+          ${uFilterClause}
+        GROUP BY ga.id
+        ORDER BY ga.created_at DESC
+        LIMIT $${uIdx} OFFSET $${uIdx + 1}
+      `, uParams);
+
+      const unifiedCountRes = await pool.query(`
+        SELECT COUNT(*)::int AS total
+        FROM group_accounts ga
+        WHERE ga.group_id = $1
+          AND (ga.email ILIKE $2 OR ga.name ILIKE $2 OR ga.username ILIKE $2)
+          ${uFilterClause}
+      `, countParamsUnified);
+
+      return res.json({
+        success: true,
+        data: {
+          mode: 'unified_account',
+          users: unifiedRes.rows,
+          pagination: {
+            page: parseInt(page, 10),
+            limit: parseInt(limit, 10),
+            total: parseInt(unifiedCountRes.rows[0]?.total || 0, 10),
+          },
+        },
+      });
+    }
+
     const filterClause = filters.length > 0 ? `AND ${filters.join(' AND ')}` : '';
 
     params.push(limit, offset);
@@ -517,7 +647,37 @@ const blockUserFromGroup = async (req, res) => {
       });
     }
 
-    // Use the database function to block user
+    // Unified mode: block canonical group_account, mirror to linked users, and revoke all refresh tokens
+    const groupMeta = await getGroupMeta(groupId).catch(() => null);
+    if (isUnifiedGroup(groupMeta)) {
+      const targetRes = await pool.query(
+        `SELECT id FROM group_accounts WHERE group_id = $1 AND id = $2
+         UNION
+         SELECT group_account_id AS id FROM users WHERE id = $2 AND group_account_id IS NOT NULL
+         LIMIT 1`,
+        [groupId, userId]
+      );
+      if (targetRes.rows.length > 0) {
+        const gaId = targetRes.rows[0].id;
+        await pool.query(
+          'UPDATE group_accounts SET is_blocked = true, blocked_reason = $1, updated_at = NOW() WHERE id = $2',
+          [reason || null, gaId]
+        );
+        await mirrorGroupAccountToUsers(pool, gaId, { is_blocked: true });
+        await pool.query(
+          `DELETE FROM user_refresh_tokens urt
+           USING users u
+           WHERE urt.user_id = u.id AND u.group_account_id = $1`,
+          [gaId]
+        );
+        return res.json({
+          success: true,
+          message: 'Group account blocked across all connected apps and active sessions revoked',
+        });
+      }
+    }
+
+    // Use the database function to block user (legacy per-app mode)
     await pool.query(
       'SELECT block_user_from_group($1, $2, $3, $4)',
       [groupId, userId, developerId, reason || null]
@@ -558,7 +718,31 @@ const unblockUserFromGroup = async (req, res) => {
       });
     }
 
-    // Use the database function to unblock user
+    // Unified mode: unblock canonical group_account and mirror to linked users
+    const groupMeta = await getGroupMeta(groupId).catch(() => null);
+    if (isUnifiedGroup(groupMeta)) {
+      const targetRes = await pool.query(
+        `SELECT id FROM group_accounts WHERE group_id = $1 AND id = $2
+         UNION
+         SELECT group_account_id AS id FROM users WHERE id = $2 AND group_account_id IS NOT NULL
+         LIMIT 1`,
+        [groupId, userId]
+      );
+      if (targetRes.rows.length > 0) {
+        const gaId = targetRes.rows[0].id;
+        await pool.query(
+          'UPDATE group_accounts SET is_blocked = false, blocked_reason = NULL, updated_at = NOW() WHERE id = $1',
+          [gaId]
+        );
+        await mirrorGroupAccountToUsers(pool, gaId, { is_blocked: false });
+        return res.json({
+          success: true,
+          message: 'Group account unblocked across all connected apps',
+        });
+      }
+    }
+
+    // Use the database function to unblock user (legacy per-app mode)
     await pool.query(
       'SELECT unblock_user_from_group($1, $2)',
       [groupId, userId]
@@ -618,11 +802,43 @@ const bulkBlockUsers = async (req, res) => {
     const bulkOpId = bulkOpResult.rows[0].id;
 
     try {
-      // Use the database function to bulk block users
-      const result = await pool.query(
-        'SELECT bulk_block_users_in_group($1, $2, $3, $4) as blocked_count',
-        [groupId, user_ids, developerId, reason || null]
-      );
+      const bulkGroupMeta = await getGroupMeta(groupId).catch(() => null);
+      let blockedCount = 0;
+
+      if (isUnifiedGroup(bulkGroupMeta)) {
+        const gaRes = await pool.query(
+          `SELECT DISTINCT id FROM (
+             SELECT id FROM group_accounts WHERE group_id = $1 AND id = ANY($2::uuid[])
+             UNION
+             SELECT group_account_id AS id FROM users WHERE id = ANY($2::uuid[]) AND group_account_id IS NOT NULL
+           ) t`,
+          [groupId, user_ids]
+        );
+        const gaIds = gaRes.rows.map((r) => r.id);
+        if (gaIds.length > 0) {
+          await pool.query(
+            'UPDATE group_accounts SET is_blocked = true, blocked_reason = $1, updated_at = NOW() WHERE id = ANY($2::uuid[])',
+            [reason || null, gaIds]
+          );
+          await pool.query(
+            'UPDATE users SET is_blocked = true, updated_at = NOW() WHERE group_account_id = ANY($1::uuid[])',
+            [gaIds]
+          );
+          await pool.query(
+            `DELETE FROM user_refresh_tokens urt
+             USING users u
+             WHERE urt.user_id = u.id AND u.group_account_id = ANY($1::uuid[])`,
+            [gaIds]
+          );
+          blockedCount = gaIds.length;
+        }
+      } else {
+        const result = await pool.query(
+          'SELECT bulk_block_users_in_group($1, $2, $3, $4) as blocked_count',
+          [groupId, user_ids, developerId, reason || null]
+        );
+        blockedCount = result.rows[0].blocked_count;
+      }
 
       // Update bulk operation status
       await pool.query(`
@@ -633,9 +849,9 @@ const bulkBlockUsers = async (req, res) => {
 
       res.json({
         success: true,
-        message: `Successfully blocked ${result.rows[0].blocked_count} users from group`,
+        message: `Successfully blocked ${blockedCount} users from group`,
         data: {
-          blocked_count: result.rows[0].blocked_count,
+          blocked_count: blockedCount,
           bulk_operation_id: bulkOpId
         }
       });
@@ -698,11 +914,37 @@ const bulkUnblockUsers = async (req, res) => {
     const bulkOpId = bulkOpResult.rows[0].id;
 
     try {
-      // Use the database function to bulk unblock users
-      const result = await pool.query(
-        'SELECT bulk_unblock_users_in_group($1, $2) as unblocked_count',
-        [groupId, user_ids]
-      );
+      const bulkGroupMeta = await getGroupMeta(groupId).catch(() => null);
+      let unblockedCount = 0;
+
+      if (isUnifiedGroup(bulkGroupMeta)) {
+        const gaRes = await pool.query(
+          `SELECT DISTINCT id FROM (
+             SELECT id FROM group_accounts WHERE group_id = $1 AND id = ANY($2::uuid[])
+             UNION
+             SELECT group_account_id AS id FROM users WHERE id = ANY($2::uuid[]) AND group_account_id IS NOT NULL
+           ) t`,
+          [groupId, user_ids]
+        );
+        const gaIds = gaRes.rows.map((r) => r.id);
+        if (gaIds.length > 0) {
+          await pool.query(
+            'UPDATE group_accounts SET is_blocked = false, blocked_reason = NULL, updated_at = NOW() WHERE id = ANY($1::uuid[])',
+            [gaIds]
+          );
+          await pool.query(
+            'UPDATE users SET is_blocked = false, updated_at = NOW() WHERE group_account_id = ANY($1::uuid[])',
+            [gaIds]
+          );
+          unblockedCount = gaIds.length;
+        }
+      } else {
+        const result = await pool.query(
+          'SELECT bulk_unblock_users_in_group($1, $2) as unblocked_count',
+          [groupId, user_ids]
+        );
+        unblockedCount = result.rows[0].unblocked_count;
+      }
 
       // Update bulk operation status
       await pool.query(`
@@ -713,9 +955,9 @@ const bulkUnblockUsers = async (req, res) => {
 
       res.json({
         success: true,
-        message: `Successfully unblocked ${result.rows[0].unblocked_count} users from group`,
+        message: `Successfully unblocked ${unblockedCount} users from group`,
         data: {
-          unblocked_count: result.rows[0].unblocked_count,
+          unblocked_count: unblockedCount,
           bulk_operation_id: bulkOpId
         }
       });
@@ -745,7 +987,7 @@ const addUserToGroup = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const { email, name, username, password, auto_apply_to_all_apps = true } = req.body;
+    const { email, name, username, password, email_verified = false, auto_apply_to_all_apps = true } = req.body;
 
     if (!email) {
       return res.status(400).json({
@@ -780,32 +1022,65 @@ const addUserToGroup = async (req, res) => {
       });
     }
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const normalizedUsername = username ? String(username).trim().toLowerCase() : null;
+    const normalizedName = name ? String(name).trim() : null;
+    const passwordHash = password && String(password).length >= 6
+      ? await bcrypt.hash(String(password), await bcrypt.genSalt(10))
+      : null;
+
+    const groupMeta = await getGroupMeta(groupId).catch(() => null);
+    const unified = isUnifiedGroup(groupMeta);
+
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+
+      let groupAccountId = null;
+      if (unified) {
+        const { account } = await findOrCreateGroupAccount(client, {
+          groupId,
+          email: normalizedEmail,
+          emailVerified: Boolean(email_verified),
+          username: normalizedUsername,
+          name: normalizedName,
+          passwordHash,
+        });
+        groupAccountId = account.id;
+      }
 
       const createdUsers = [];
 
       // Create user in each app if auto_apply_to_all_apps is true
       if (auto_apply_to_all_apps) {
         for (const app of appsResult.rows) {
-          // Check if user already exists in this app
           const existingUser = await client.query(
-            'SELECT id FROM users WHERE app_id = $1 AND email = $2',
-            [app.id, email]
+            'SELECT id FROM users WHERE app_id = $1 AND LOWER(email) = $2',
+            [app.id, normalizedEmail]
           );
 
           let userId;
           if (existingUser.rows.length === 0) {
-            // Create new user (simplified - adjust based on your auth logic)
-            const userResult = await client.query(`
-              INSERT INTO users (app_id, email, name, username, email_verified, created_at, updated_at)
-              VALUES ($1, $2, $3, $4, false, NOW(), NOW())
-              RETURNING id
-            `, [app.id, email, name, username]);
+            const userResult = groupAccountId
+              ? await client.query(`
+                  INSERT INTO users (app_id, group_account_id, email, name, username, password_hash, email_verified, created_manually, created_at, updated_at)
+                  VALUES ($1, $2, $3, $4, $5, $6, $7, true, NOW(), NOW())
+                  RETURNING id
+                `, [app.id, groupAccountId, normalizedEmail, normalizedName, normalizedUsername, passwordHash, Boolean(email_verified)])
+              : await client.query(`
+                  INSERT INTO users (app_id, email, name, username, password_hash, email_verified, created_manually, created_at, updated_at)
+                  VALUES ($1, $2, $3, $4, $5, $6, true, NOW(), NOW())
+                  RETURNING id
+                `, [app.id, normalizedEmail, normalizedName, normalizedUsername, passwordHash, Boolean(email_verified)]);
             userId = userResult.rows[0].id;
           } else {
             userId = existingUser.rows[0].id;
+            if (groupAccountId) {
+              await client.query(
+                'UPDATE users SET group_account_id = $1, updated_at = NOW() WHERE id = $2',
+                [groupAccountId, userId]
+              );
+            }
           }
 
           // Add to group_user_logins
@@ -823,8 +1098,10 @@ const addUserToGroup = async (req, res) => {
 
       res.json({
         success: true,
-        message: `User added to ${createdUsers.length} apps in the group`,
-        data: { created_users: createdUsers }
+        message: unified
+          ? `Unified group account added and linked to ${createdUsers.length} apps`
+          : `User added to ${createdUsers.length} apps in the group`,
+        data: { group_account_id: groupAccountId, created_users: createdUsers }
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -1386,6 +1663,75 @@ const disableCommonMode = async (req, res) => {
 };
 
 /**
+ * Pre-migration conflict preview before switching a group to unified_account mode.
+ * GET /group-settings/:groupId/unified-migration-preview
+ */
+const getUnifiedMigrationPreview = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+
+    const groupCheck = await pool.query(
+      'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    const statsRes = await pool.query(
+      `SELECT
+         COUNT(u.id)::int AS total_users,
+         COUNT(DISTINCT LOWER(u.email))::int AS unique_emails,
+         COUNT(*) FILTER (WHERE u.mfa_enabled = true)::int AS mfa_enabled_users
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE da.group_id = $1 AND u.email IS NOT NULL AND u.email <> ''`,
+      [groupId]
+    );
+
+    const dupEmailRes = await pool.query(
+      `SELECT LOWER(u.email) AS email,
+              ARRAY_AGG(DISTINCT da.app_name ORDER BY da.app_name) AS apps,
+              COUNT(DISTINCT da.id)::int AS app_count
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE da.group_id = $1 AND u.email IS NOT NULL AND u.email <> ''
+       GROUP BY LOWER(u.email)
+       HAVING COUNT(DISTINCT da.id) > 1`,
+      [groupId]
+    );
+
+    const usernameConflictsRes = await pool.query(
+      `SELECT LOWER(u.username) AS username,
+              ARRAY_AGG(DISTINCT LOWER(u.email) ORDER BY LOWER(u.email)) AS emails
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE da.group_id = $1 AND NULLIF(u.username, '') IS NOT NULL
+       GROUP BY LOWER(u.username)
+       HAVING COUNT(DISTINCT LOWER(u.email)) > 1`,
+      [groupId]
+    );
+
+    res.json({
+      success: true,
+      data: {
+        group_name: groupCheck.rows[0].name,
+        total_users: statsRes.rows[0]?.total_users || 0,
+        unique_emails: statsRes.rows[0]?.unique_emails || 0,
+        mfa_enabled_users: statsRes.rows[0]?.mfa_enabled_users || 0,
+        duplicate_email_users: dupEmailRes.rows,
+        username_conflicts: usernameConflictsRes.rows,
+        has_conflicts: usernameConflictsRes.rows.length > 0,
+      },
+    });
+  } catch (error) {
+    console.error('getUnifiedMigrationPreview error:', error);
+    res.status(500).json({ success: false, message: 'Failed to preview migration', error: error.message });
+  }
+};
+
+/**
  * Migrate an existing group's users into canonical group_accounts (Meta-style Account Manager).
  * POST /group-settings/:groupId/migrate-unified-accounts
  */
@@ -1393,6 +1739,7 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
+    const resolutions = req.body && typeof req.body.resolutions === 'object' ? req.body.resolutions : {};
 
     const groupCheck = await pool.query(
       'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
@@ -1435,6 +1782,10 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
         let groupAccountId = seenEmails.get(emailKey);
 
         if (!groupAccountId) {
+          const resolvedUsername = Object.prototype.hasOwnProperty.call(resolutions, emailKey)
+            ? (resolutions[emailKey] ? String(resolutions[emailKey]).trim().toLowerCase() : null)
+            : (u.username ? String(u.username).trim().toLowerCase() : null);
+
           const existingGa = await client.query(
             'SELECT id FROM group_accounts WHERE group_id = $1 AND LOWER(email) = $2 LIMIT 1',
             [groupId, emailKey]
@@ -1453,7 +1804,7 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
                 groupId,
                 emailKey,
                 Boolean(u.email_verified),
-                u.username ? String(u.username).trim().toLowerCase() : null,
+                resolvedUsername,
                 u.name || null,
                 u.password_hash || null,
                 Boolean(u.google_linked),
@@ -1524,7 +1875,14 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
       }
 
       await client.query(
-        `UPDATE app_groups SET account_mode = 'unified_account', updated_at = NOW() WHERE id = $1`,
+        `UPDATE app_groups
+         SET account_mode = 'unified_account',
+             use_common_email = true,
+             use_common_username = true,
+             use_common_name = true,
+             use_common_password = true,
+             updated_at = NOW()
+         WHERE id = $1`,
         [groupId]
       );
 
@@ -1845,6 +2203,7 @@ module.exports = {
   detectCommonModeConflicts,
   enableCommonMode,
   disableCommonMode,
+  getUnifiedMigrationPreview,
   migrateGroupToUnifiedAccounts,
   setGroupAccountMode,
   updateAccountCenterBranding,

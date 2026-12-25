@@ -32,8 +32,9 @@ router.post('/auth/verify-email-set-password-google-user', publicApis.verifyEmai
 router.get('/auth/verify-change-password', publicApis.verifyChangePassword);
 router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
 
-// Public Account Center config (resolved by slug or X-Forwarded-Host custom domain)
+// Public Account Center config & browser sign-in (resolved by slug or X-Forwarded-Host custom domain)
 router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
+router.post('/account-center/public/login', accountCenter.publicAccountCenterLogin);
 // Internal TLS domain allowlist for Caddy On-Demand TLS / edge proxy
 router.get('/internal/tls/allow-domain', accountCenter.allowTlsDomain);
 
@@ -91,6 +92,7 @@ router.get('/:apiKey/account-center/overview', accountCenter.getAccountCenterOve
 router.patch('/:apiKey/account-center/profile', accountCenter.updateAccountCenterProfile);
 router.post('/:apiKey/account-center/logout-all', accountCenter.logoutAllApps);
 router.delete('/:apiKey/account-center/apps/:targetAppId', accountCenter.unlinkAppFromAccountCenter);
+router.post('/:apiKey/account-center/security/change-password', accountCenter.changeAccountCenterPassword);
 router.post('/:apiKey/account-center/security/mfa/setup', accountCenter.setupGroupAccountMFA);
 router.post('/:apiKey/account-center/security/mfa/confirm', accountCenter.confirmGroupAccountMFA);
 router.post('/:apiKey/account-center/security/mfa/disable', accountCenter.disableGroupAccountMFA);

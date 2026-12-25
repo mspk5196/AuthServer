@@ -343,6 +343,44 @@ const mirrorGroupAccountToUsers = async (db, groupAccountId, updates = {}) => {
   );
 };
 
+/**
+ * When an existing app is moved into a unified_account group, automatically link
+ * (or create) canonical group_accounts rows for its users.
+ */
+const reconcileAppUsersIntoUnifiedGroup = async (db, { appId, groupId }) => {
+  if (!appId || !groupId) return { linked: 0, created: 0 };
+  const groupMeta = await getGroupMeta(groupId, db);
+  if (!isUnifiedGroup(groupMeta)) return { linked: 0, created: 0 };
+
+  const usersRes = await db.query(
+    `SELECT * FROM users WHERE app_id = $1 AND email IS NOT NULL AND email <> '' AND group_account_id IS NULL`,
+    [appId]
+  );
+
+  let linked = 0;
+  let created = 0;
+  for (const u of usersRes.rows) {
+    const { account, created: wasCreated } = await findOrCreateGroupAccount(db, {
+      groupId,
+      email: u.email,
+      emailVerified: Boolean(u.email_verified),
+      username: u.username || null,
+      name: u.name || null,
+      passwordHash: u.password_hash || null,
+      googleLinked: Boolean(u.google_linked),
+      googleId: u.google_id || null,
+      extra: u.extra || {},
+    });
+    if (wasCreated) created++;
+    await db.query(
+      `UPDATE users SET group_account_id = $1, updated_at = NOW() WHERE id = $2`,
+      [account.id, u.id]
+    );
+    linked++;
+  }
+  return { linked, created };
+};
+
 module.exports = {
   DEFAULT_BRANDING,
   sanitizeBrandingConfig,
@@ -354,4 +392,5 @@ module.exports = {
   findOrCreateGroupAccount,
   ensureAppMembership,
   mirrorGroupAccountToUsers,
+  reconcileAppUsersIntoUnifiedGroup,
 };

@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { api } from '../../../services/api';
 import { tokenService } from '../../../services/tokenService';
 import AccountCenterTab from './AccountCenterTab';
+import IdentitySyncTab from './IdentitySyncTab';
 import { 
   FolderKanban, 
   ArrowLeft, 
@@ -113,7 +114,6 @@ export default function GroupSettings() {
   useEffect(() => {
     if (activeTab === 'users') {
       fetchUsers();
-    } else if (activeTab === 'bulk-ops') {
       fetchBulkOperations();
     }
   }, [activeTab, userPage, userSearch, filters]);
@@ -129,7 +129,7 @@ export default function GroupSettings() {
         setUseCommonOAuth(groupData.use_common_google_oauth || false);
         setGroupMfaPolicy(groupData.mfa_policy || 'optional');
         setCommonClientId(groupData.common_google_client_id || '');
-        setCommonClientSecret(groupData.common_google_client_secret || '');
+        setCommonClientSecret('');
         setUseCommonExtraFields(groupData.use_common_extra_fields || false);
         setCommonExtraFields(groupData.common_extra_fields || []);
         
@@ -783,13 +783,11 @@ export default function GroupSettings() {
 
   const tabs = [
     { id: 'general', label: 'General', icon: FolderKanban },
-    { id: 'oauth', label: 'OAuth', icon: KeyRound },
+    { id: 'identity', label: 'Identity & Sync', icon: RefreshCw },
+    { id: 'auth-security', label: 'Auth & Security', icon: ShieldCheck },
     { id: 'fields', label: 'Extra Fields', icon: Layers },
-    { id: 'mfa', label: 'MFA Security', icon: ShieldCheck },
-    { id: 'data-mgmt', label: 'Data Management', icon: RefreshCw },
-    { id: 'account-center', label: 'Account Center', icon: ShieldCheck },
+    { id: 'account-center', label: 'Account Center', icon: KeyRound },
     { id: 'users', label: 'Users', icon: Users },
-    { id: 'bulk-ops', label: 'Bulk Operations', icon: Zap },
   ];
 
   return (
@@ -820,7 +818,7 @@ export default function GroupSettings() {
           </span>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100">
             <Users className="w-3.5 h-3.5 text-indigo-500" />
-            {group.total_users} Users
+            {group.unique_accounts ?? group.total_users} {group.account_mode === 'unified_account' ? 'Accounts' : 'Users'}
           </span>
           {group.blocked_users_count > 0 && (
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-100">
@@ -905,7 +903,7 @@ export default function GroupSettings() {
                 </div>
                 <div className="p-4 bg-slate-50 border border-slate-100 rounded-xl">
                   <span className="text-xs text-slate-400 font-medium">Total Registered Users</span>
-                  <p className="text-xl font-bold text-slate-900 mt-1">{group.total_users}</p>
+                  <p className="text-xl font-bold text-slate-900 mt-1">{group.unique_accounts ?? group.total_users}</p>
                 </div>
               </div>
             </div>
@@ -950,7 +948,7 @@ export default function GroupSettings() {
         )}
 
         {/* 2. OAUTH TAB */}
-        {activeTab === 'oauth' && (
+        {activeTab === 'auth-security' && (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
             <div>
               <h3 className="text-base font-semibold text-slate-900">Shared Google OAuth Configuration</h3>
@@ -1103,7 +1101,7 @@ export default function GroupSettings() {
                           type="password"
                           value={commonClientSecret}
                           onChange={(e) => setCommonClientSecret(e.target.value)}
-                          placeholder="Enter Client Secret"
+                          placeholder={group.has_common_google_secret ? '•••••••• (saved — leave blank to keep)' : 'Enter Google Client Secret'}
                           className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-hidden bg-white text-slate-900 font-mono"
                         />
                       </div>
@@ -1318,6 +1316,18 @@ export default function GroupSettings() {
         )}
 
         {/* 4. DATA MANAGEMENT TAB */}
+        {activeTab === 'identity' && (
+          <IdentitySyncTab
+            groupId={groupId}
+            group={group}
+            token={token}
+            dataManagementSettings={dataManagementSettings}
+            saving={saving}
+            onToggleCommonField={handleDataManagementToggle}
+            onRefresh={fetchGroupSettings}
+          />
+        )}
+
         {activeTab === 'account-center' && (
           <AccountCenterTab
             groupId={groupId}
@@ -1327,7 +1337,7 @@ export default function GroupSettings() {
           />
         )}
 
-        {activeTab === 'data-mgmt' && (
+        {false && (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
             <div>
               <h3 className="text-base font-semibold text-slate-900">Synchronized User Data Management</h3>
@@ -1462,8 +1472,8 @@ export default function GroupSettings() {
 
         {/* 5. USERS TAB */}
         
-        {/* MFA Security Policy Tab */}
-        {activeTab === 'mfa' && (
+        {/* MFA Security Policy (merged into Auth & Security tab) */}
+        {activeTab === 'auth-security' && (
           <div className="space-y-6">
             {/* Group-Wide Policy Card */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
@@ -1831,7 +1841,22 @@ export default function GroupSettings() {
                           </td>
                           <td className="px-3 py-3 font-medium text-slate-900">{user.email}</td>
                           <td className="px-3 py-3 text-slate-700">{user.name || '—'}</td>
-                          <td className="px-3 py-3 font-medium text-indigo-600">{user.app_name}</td>
+                          <td className="px-3 py-3 font-medium text-indigo-600">
+                            {Array.isArray(user.connected_apps) && user.connected_apps.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {user.connected_apps.map((appName) => (
+                                  <span
+                                    key={appName}
+                                    className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 rounded text-[11px] font-semibold"
+                                  >
+                                    {appName}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              user.app_name || '—'
+                            )}
+                          </td>
                           {getGroupExtraFieldKeys().map((key) => {
                             const val = user.extra?.[key];
                             return (
@@ -1923,8 +1948,8 @@ export default function GroupSettings() {
           </div>
         )}
 
-        {/* 6. BULK OPERATIONS TAB */}
-        {activeTab === 'bulk-ops' && (
+        {/* Bulk Operations Audit Trail (embedded inside Users tab) */}
+        {activeTab === 'users' && (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
             <div>
               <h3 className="text-base font-semibold text-slate-900">Bulk Operations Audit Trail</h3>

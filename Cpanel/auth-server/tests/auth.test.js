@@ -1032,4 +1032,71 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.ok(queries.some((q) => q.sql.includes('UPDATE group_accounts SET is_blocked = true')));
     assert.ok(queries.some((q) => q.sql.includes('DELETE FROM user_refresh_tokens urt')));
   });
+
+  it('publicAccountCenterGoogleLogin validates platform Google token and signs in unified group_account', async () => {
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const prevCid = process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID;
+    const prevFetch = global.fetch;
+    process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID = 'platform-google-cid.apps.googleusercontent.com';
+
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        aud: 'platform-google-cid.apps.googleusercontent.com',
+        email: 'user@example.com',
+        email_verified: 'true',
+        sub: 'google-sub-123',
+      }),
+    });
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('SELECT id, api_key, app_name FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123', app_name: 'App One' }] };
+      }
+      if (sql.includes('SELECT * FROM group_accounts')) {
+        return {
+          rows: [{
+            id: 'ga-1',
+            email: 'user@example.com',
+            name: 'Google User',
+            email_verified: true,
+            google_linked: true,
+            google_id: 'google-sub-123',
+            is_blocked: false,
+          }],
+        };
+      }
+      if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+        return {
+          rows: [{
+            id: 'u-1',
+            app_id: 'app-1',
+            group_account_id: 'ga-1',
+            email: 'user@example.com',
+            name: 'Google User',
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    try {
+      const res = createMockRes();
+      await accountCenter.publicAccountCenterGoogleLogin(
+        { headers: {}, body: { slug: 'mspk-apps', id_token: 'mock-id-token' } },
+        res
+      );
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.success, true);
+      assert.ok(res.body.data.access_token);
+      assert.equal(res.body.data.user.group_account_id, 'ga-1');
+    } finally {
+      global.fetch = prevFetch;
+      if (prevCid === undefined) delete process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID;
+      else process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID = prevCid;
+    }
+  });
 });

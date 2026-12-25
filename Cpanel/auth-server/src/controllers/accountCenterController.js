@@ -125,6 +125,8 @@ const getPublicAccountCenterConfig = async (req, res) => {
       [group.id]
     );
 
+    const platformGoogleClientId = (process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID || '').trim() || null;
+
     res.json({
       success: true,
       data: {
@@ -133,6 +135,7 @@ const getPublicAccountCenterConfig = async (req, res) => {
         group_slug: group.group_slug,
         account_mode: group.account_mode,
         custom_domain: group.custom_domain_status === 'verified' ? group.custom_account_domain : null,
+        google_client_id: platformGoogleClientId,
         branding,
         apps: appsRes.rows,
       },
@@ -903,9 +906,155 @@ const changeAccountCenterPassword = async (req, res) => {
   }
 };
 
+/**
+ * Direct Google Sign-In for the Hosted Account Center container using the platform-owned Google Client ID.
+ * POST /account-center/public/google
+ */
+const publicAccountCenterGoogleLogin = async (req, res) => {
+  try {
+    const { slug, host, id_token } = req.body || {};
+    const platformClientId = (process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID || '').trim();
+    if (!platformClientId) {
+      return res.status(503).json({
+        success: false,
+        message: 'Google Sign-In is not configured for Account Center',
+      });
+    }
+    if (!id_token || typeof id_token !== 'string') {
+      return res.status(400).json({ success: false, message: 'Google id_token is required' });
+    }
+
+    const rawSlug = typeof slug === 'string' ? slug.trim().toLowerCase() : '';
+    const forwardedHost = req.headers['x-forwarded-host'] || host || '';
+    const normalizedHost = normalizeDomain(String(forwardedHost).split(',')[0]);
+
+    let groupRes = { rows: [] };
+    if (rawSlug) {
+      groupRes = await pool.query(
+        `SELECT ag.id, ag.name, ag.public_api_key,
+                COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode
+         FROM app_groups ag
+         WHERE LOWER(to_jsonb(ag)->>'group_slug') = $1 OR ag.public_api_key = $2
+         LIMIT 1`,
+        [rawSlug, String(slug || '').trim()]
+      );
+    } else if (normalizedHost) {
+      groupRes = await pool.query(
+        `SELECT ag.id, ag.name, ag.public_api_key,
+                COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode
+         FROM app_groups ag
+         WHERE LOWER(to_jsonb(ag)->>'custom_account_domain') = $1
+           AND COALESCE(to_jsonb(ag)->>'custom_domain_status', 'none') = 'verified'
+         LIMIT 1`,
+        [normalizedHost]
+      );
+    } else {
+      return res.status(400).json({ success: false, message: 'slug or host is required' });
+    }
+
+    if (groupRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Account Center not found' });
+    }
+    const group = groupRes.rows[0];
+    if (group.account_mode !== 'unified_account') {
+      return res.status(400).json({
+        success: false,
+        message: 'Direct Account Center sign-in requires Unified Group Account mode',
+      });
+    }
+
+    // Validate Google ID token
+    const tokenResp = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(id_token.trim())}`
+    );
+    if (!tokenResp.ok) {
+      return res.status(401).json({ success: false, message: 'Invalid Google token' });
+    }
+    const googleUser = await tokenResp.json();
+    const audMatch = googleUser.aud === platformClientId || googleUser.azp === platformClientId;
+    const isVerified = googleUser.email_verified === true || googleUser.email_verified === 'true';
+    const normalizedEmail = typeof googleUser.email === 'string' ? googleUser.email.trim().toLowerCase() : '';
+
+    if (!audMatch || !isVerified || !normalizedEmail) {
+      return res.status(401).json({
+        success: false,
+        message: 'Google token is not verified or not issued for Account Center',
+      });
+    }
+
+    const appRes = await pool.query(
+      'SELECT id, api_key, app_name FROM dev_apps WHERE group_id = $1 ORDER BY created_at ASC LIMIT 1',
+      [group.id]
+    );
+    if (appRes.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'No apps are configured in this group yet' });
+    }
+    const primaryApp = appRes.rows[0];
+
+    const gaRes = await pool.query(
+      `SELECT * FROM group_accounts WHERE group_id = $1 AND LOWER(email) = $2 LIMIT 1`,
+      [group.id, normalizedEmail]
+    );
+    if (gaRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: `No ${group.name} account found for ${normalizedEmail}. Please sign in to one of the apps first.`,
+      });
+    }
+
+    const ga = gaRes.rows[0];
+    if (ga.is_blocked) {
+      return res.status(403).json({ success: false, message: 'Your group account has been blocked' });
+    }
+
+    if (!ga.google_linked || !ga.google_id) {
+      await pool.query(
+        `UPDATE group_accounts
+         SET google_linked = true,
+             google_id = COALESCE(google_id, $1),
+             email_verified = true,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [googleUser.sub || null, ga.id]
+      );
+      ga.google_linked = true;
+    }
+
+    const membership = await ensureAppMembership(pool, {
+      appId: primaryApp.id,
+      groupId: group.id,
+      groupAccount: ga,
+    });
+
+    const token = jwt.sign(
+      { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
+      process.env.JWT_SECRET,
+      { expiresIn: 3600 }
+    );
+
+    res.json({
+      success: true,
+      data: {
+        access_token: token,
+        api_key: primaryApp.api_key,
+        user: {
+          id: membership.id,
+          group_account_id: ga.id,
+          email: ga.email,
+          name: ga.name,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('publicAccountCenterGoogleLogin error:', err);
+    res.status(500).json({ success: false, message: 'Google sign-in failed' });
+  }
+};
+
 module.exports = {
   getPublicAccountCenterConfig,
   publicAccountCenterLogin,
+  publicAccountCenterGoogleLogin,
   allowTlsDomain,
   createSsoTicket,
   redeemSsoTicket,

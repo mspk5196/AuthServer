@@ -66,30 +66,53 @@ const Privacy = () => {
           ) : (
             <>
               <p className="text-base text-slate-800 font-medium">
-                We collect only the essential information necessary to provide and secure authentication services across your applications.
+                MSPK™ Apps (&ldquo;we&rdquo;, &ldquo;our&rdquo;, or &ldquo;us&rdquo;) operates the MSPK™ Auth Platform, Developer CPanel, multi-language SDKs, and the hosted End-User Account Center (<code>accounts.mspkapps.in</code>). This Privacy Policy explains how we collect, process, and protect information for both Developers and End-Users.
               </p>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
                 <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                   <Shield className="w-5 h-5 text-emerald-600" />
-                  1. Information We Collect
+                  1. Our Roles (Data Controller &amp; Data Processor)
                 </h2>
                 <p>
-                  This includes developer account details (name, email address, profile avatar), application identifiers (Client IDs, secrets), and basic authentication telemetry. User data passing through tokens is processed strictly for signature verification and session lifecycle management.
+                  For <strong>Developer accounts</strong> (registration, billing, CPanel access, and API keys), MSPK™ Apps acts as the <strong>Data Controller</strong>. For <strong>End-User authentication</strong> within Developer applications and App Groups, MSPK™ Apps acts as a <strong>Data Processor</strong> on behalf of the respective Developer, operating the authentication backend and the hosted <strong>Account Center</strong> (<code>accounts.mspkapps.in</code>).
                 </p>
               </div>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
-                <h2 className="text-lg font-bold text-slate-900">2. No Third-Party Data Selling</h2>
+                <h2 className="text-lg font-bold text-slate-900">2. Information We Collect</h2>
+                <ul className="list-disc pl-5 space-y-1.5">
+                  <li><strong>Developer Information:</strong> Full name, username, email address, bcrypt-hashed password, encrypted 2FA/TOTP secrets, and Razorpay subscription/billing metadata.</li>
+                  <li><strong>End-User &amp; Unified Group Account Data:</strong> Email address, name, username, bcrypt-hashed password, verification status, optional developer-configured extra fields, encrypted 2FA/TOTP secrets &amp; hashed backup codes, and login audit logs (IP address, User-Agent, timestamp).</li>
+                  <li><strong>OAuth &amp; Federation Data:</strong> When signing in with Google (including Platform Google Sign-In on <code>accounts.mspkapps.in</code>), we receive your Google subject ID (<code>sub</code>), verified email address, and display name.</li>
+                </ul>
+              </div>
+
+              <div className="border-t border-slate-100 pt-6 space-y-3">
+                <h2 className="text-lg font-bold text-slate-900">3. Hosted Account Center &amp; Unified Group Accounts</h2>
                 <p>
-                  We never sell, rent, or trade your personal information or user session data to third parties. We share data only with necessary infrastructure providers (such as encrypted transactional email delivery and Razorpay payment gateway) to perform core functions.
+                  When a Developer enables <strong>Unified Group Account</strong> mode for an App Group, end-user identity, unified profile fields, password hashes, and group-wide 2FA are stored in a single canonical group account and managed through the hosted <strong>Account Center</strong> (<code>accounts.mspkapps.in</code>), handled by MSPK™ Auth Server. End-users can view connected applications, update shared profile details, manage group-wide 2FA, unlink specific applications, and revoke active sessions across the group.
                 </p>
               </div>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
-                <h2 className="text-lg font-bold text-slate-900">3. Cryptographic Security Standards</h2>
+                <h2 className="text-lg font-bold text-slate-900">4. How We Use &amp; Share Data (No Selling)</h2>
                 <p>
-                  All credentials and tokens are transmitted over TLS/HTTPS with industry standard hashing (Argon2 / BCrypt / SHA-256) and AES payload encryption where applicable.
+                  We never sell, rent, or trade personal data or user session tokens. Data is processed strictly to authenticate users, issue and verify signed JWTs/SSO tickets, send transactional security emails (verification, password reset, MFA alerts), prevent abuse/rate-limit violations, and process Developer subscriptions via Razorpay.
+                </p>
+              </div>
+
+              <div className="border-t border-slate-100 pt-6 space-y-3">
+                <h2 className="text-lg font-bold text-slate-900">5. Cryptographic Security &amp; Retention</h2>
+                <p>
+                  All traffic is encrypted in transit over TLS/HTTPS. Passwords and recovery codes are hashed with bcrypt; TOTP secrets and application API secrets are encrypted at rest with AES-256 using unique per-record random IVs; and backend SDK calls are authenticated with HMAC-SHA256 signatures. Short-lived verification and cross-app SSO tickets expire automatically and are single-use.
+                </p>
+              </div>
+
+              <div className="border-t border-slate-100 pt-6 space-y-3">
+                <h2 className="text-lg font-bold text-slate-900">6. Your Rights &amp; Contact</h2>
+                <p>
+                  Developers and end-users may access, update, or delete their account data via CPanel, the hosted Account Center (<code>accounts.mspkapps.in</code>), or the respective application&apos;s account deletion flow. For privacy inquiries, contact <a href="mailto:support@mspkapps.in" className="text-emerald-700 font-semibold underline">support@mspkapps.in</a>.
                 </p>
               </div>
             </>

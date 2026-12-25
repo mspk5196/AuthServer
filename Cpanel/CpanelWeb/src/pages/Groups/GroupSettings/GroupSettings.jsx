@@ -960,9 +960,9 @@ export default function GroupSettings() {
             {/* Toggle switch */}
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between">
               <div>
-                <h4 className="text-sm font-semibold text-slate-900">Enable Group-Wide Common OAuth</h4>
+                <h4 className="text-sm font-semibold text-slate-900">Enable Group-Wide Common OAuth (Recommended)</h4>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  When enabled, all member apps inherit these credentials for Google sign-in.
+                  When enabled, all member apps share one Google Client ID. Disable to let each app use its own Google Client ID.
                 </p>
               </div>
 

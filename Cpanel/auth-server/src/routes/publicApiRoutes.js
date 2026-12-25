@@ -35,6 +35,7 @@ router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
 // Public Account Center config & browser sign-in (resolved by slug or X-Forwarded-Host custom domain)
 router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
 router.post('/account-center/public/login', accountCenter.publicAccountCenterLogin);
+router.post('/account-center/public/google', accountCenter.publicAccountCenterGoogleLogin);
 
 // Browser-safe Account Center routes (authenticated by end-user Bearer JWT, no API key/secret needed)
 router.get('/account-center/me/overview', accountCenter.getAccountCenterOverview);

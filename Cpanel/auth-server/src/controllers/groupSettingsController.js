@@ -167,7 +167,7 @@ const updateGroupSettings = async (req, res) => {
 
     if (use_common_google_oauth !== undefined) {
       updates.push(`use_common_google_oauth = $${paramCount++}`);
-      values.push(use_common_google_oauth);
+      values.push(Boolean(use_common_google_oauth));
     }
 
     if (common_google_client_id !== undefined) {
@@ -265,16 +265,16 @@ const updateGroupSettings = async (req, res) => {
 
     const result = await pool.query(query, values);
 
-    // If enabling common OAuth, optionally apply to all apps in group
+    // If enabling common OAuth, apply single Client ID to all apps in group
     if (use_common_google_oauth && common_google_client_id) {
       await pool.query(`
         UPDATE dev_apps
         SET 
           google_client_id = $1,
-          google_client_secret = $2,
+          google_client_secret = COALESCE(NULLIF($2, ''), google_client_secret),
           updated_at = NOW()
         WHERE group_id = $3 AND developer_id = $4
-      `, [common_google_client_id, common_google_client_secret, groupId, developerId]);
+      `, [common_google_client_id, common_google_client_secret || '', groupId, developerId]);
     }
 
     // Detect removed common extra fields (when updating common_extra_fields array)
@@ -1722,6 +1722,17 @@ const getUnifiedMigrationPreview = async (req, res) => {
       [groupId]
     );
 
+    const oauthAppsRes = await pool.query(
+      `SELECT id, app_name, google_client_id
+       FROM dev_apps
+       WHERE group_id = $1 AND NULLIF(TRIM(google_client_id), '') IS NOT NULL
+       ORDER BY app_name ASC`,
+      [groupId]
+    );
+    const distinctClientIds = [
+      ...new Set(oauthAppsRes.rows.map((a) => String(a.google_client_id).trim())),
+    ];
+
     res.json({
       success: true,
       data: {
@@ -1731,7 +1742,10 @@ const getUnifiedMigrationPreview = async (req, res) => {
         mfa_enabled_users: statsRes.rows[0]?.mfa_enabled_users || 0,
         duplicate_email_users: dupEmailRes.rows,
         username_conflicts: usernameConflictsRes.rows,
-        has_conflicts: usernameConflictsRes.rows.length > 0,
+        oauth_apps: oauthAppsRes.rows,
+        distinct_google_client_ids: distinctClientIds,
+        has_oauth_conflict: distinctClientIds.length > 1,
+        has_conflicts: usernameConflictsRes.rows.length > 0 || distinctClientIds.length > 1,
       },
     });
   } catch (error) {
@@ -1748,7 +1762,9 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const resolutions = req.body && typeof req.body.resolutions === 'object' ? req.body.resolutions : {};
+    const { resolutions: rawResolutions, selected_oauth_app_id, oauth_mode = 'single' } = req.body || {};
+    const resolutions = rawResolutions && typeof rawResolutions === 'object' ? rawResolutions : {};
+    const useSingleOAuth = oauth_mode !== 'per_app';
 
     const groupCheck = await pool.query(
       'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
@@ -1883,6 +1899,57 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
         }
       }
 
+      // Apply developer's Google OAuth choice: single shared Client ID (recommended) or per-app Client IDs
+      let chosenClientId = null;
+      let chosenClientSecret = null;
+      if (useSingleOAuth) {
+        if (selected_oauth_app_id) {
+          const selApp = await client.query(
+            `SELECT google_client_id, google_client_secret
+             FROM dev_apps WHERE id = $1 AND group_id = $2`,
+            [selected_oauth_app_id, groupId]
+          );
+          if (selApp.rows.length > 0 && selApp.rows[0].google_client_id) {
+            chosenClientId = String(selApp.rows[0].google_client_id).trim();
+            chosenClientSecret = selApp.rows[0].google_client_secret || null;
+          }
+        }
+        if (!chosenClientId) {
+          const grpOAuth = await client.query(
+            'SELECT common_google_client_id, common_google_client_secret FROM app_groups WHERE id = $1',
+            [groupId]
+          );
+          if (grpOAuth.rows[0]?.common_google_client_id) {
+            chosenClientId = String(grpOAuth.rows[0].common_google_client_id).trim();
+            chosenClientSecret = grpOAuth.rows[0].common_google_client_secret || null;
+          }
+        }
+        if (!chosenClientId) {
+          const firstOAuth = await client.query(
+            `SELECT google_client_id, google_client_secret
+             FROM dev_apps
+             WHERE group_id = $1 AND NULLIF(TRIM(google_client_id), '') IS NOT NULL
+             ORDER BY created_at ASC LIMIT 1`,
+            [groupId]
+          );
+          if (firstOAuth.rows.length > 0) {
+            chosenClientId = String(firstOAuth.rows[0].google_client_id).trim();
+            chosenClientSecret = firstOAuth.rows[0].google_client_secret || null;
+          }
+        }
+
+        if (chosenClientId) {
+          await client.query(
+            `UPDATE dev_apps
+             SET google_client_id = $1,
+                 google_client_secret = COALESCE($2, google_client_secret),
+                 updated_at = NOW()
+             WHERE group_id = $3`,
+            [chosenClientId, chosenClientSecret, groupId]
+          );
+        }
+      }
+
       await client.query(
         `UPDATE app_groups
          SET account_mode = 'unified_account',
@@ -1890,9 +1957,12 @@ const migrateGroupToUnifiedAccounts = async (req, res) => {
              use_common_username = true,
              use_common_name = true,
              use_common_password = true,
+             use_common_google_oauth = $2,
+             common_google_client_id = CASE WHEN $2 THEN COALESCE($3, common_google_client_id) ELSE common_google_client_id END,
+             common_google_client_secret = CASE WHEN $2 THEN COALESCE($4, common_google_client_secret) ELSE common_google_client_secret END,
              updated_at = NOW()
          WHERE id = $1`,
-        [groupId]
+        [groupId, useSingleOAuth, chosenClientId, chosenClientSecret]
       );
 
       await client.query('COMMIT');
@@ -1951,6 +2021,24 @@ const setGroupAccountMode = async (req, res) => {
       return migrateGroupToUnifiedAccounts(req, res);
     }
 
+    // When switching back to per_app, copy the group's single Google Client ID to all apps in the group
+    const groupOAuthRes = await pool.query(
+      'SELECT common_google_client_id, common_google_client_secret FROM app_groups WHERE id = $1',
+      [groupId]
+    );
+    const sharedClientId = groupOAuthRes.rows[0]?.common_google_client_id;
+    const sharedClientSecret = groupOAuthRes.rows[0]?.common_google_client_secret;
+    if (sharedClientId) {
+      await pool.query(
+        `UPDATE dev_apps
+         SET google_client_id = $1,
+             google_client_secret = COALESCE($2, google_client_secret),
+             updated_at = NOW()
+         WHERE group_id = $3`,
+        [sharedClientId, sharedClientSecret || null, groupId]
+      );
+    }
+
     await pool.query(
       `UPDATE app_groups SET account_mode = 'per_app', updated_at = NOW() WHERE id = $1`,
       [groupId]
@@ -1958,8 +2046,10 @@ const setGroupAccountMode = async (req, res) => {
 
     res.json({
       success: true,
-      message: 'Group switched to per-app account mode',
-      data: { account_mode: 'per_app' },
+      message: sharedClientId
+        ? 'Switched to per-app account mode and copied the group Google Client ID to all member apps.'
+        : 'Group switched to per-app account mode',
+      data: { account_mode: 'per_app', copied_client_id: Boolean(sharedClientId) },
     });
   } catch (error) {
     console.error('setGroupAccountMode error:', error);

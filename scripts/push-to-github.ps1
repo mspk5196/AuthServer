@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.7.1"
+$env:VERSION = "v1.7.2"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Disabled custom domain option"
+git commit -m "Unified and per-app google client id options for devs"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

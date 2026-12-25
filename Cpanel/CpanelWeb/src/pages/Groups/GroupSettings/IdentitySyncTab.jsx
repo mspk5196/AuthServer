@@ -17,6 +17,8 @@ export default function IdentitySyncTab({
   const [error, setError] = useState('');
   const [preview, setPreview] = useState(null);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [oauthModeChoice, setOauthModeChoice] = useState('single');
+  const [selectedOAuthAppId, setSelectedOAuthAppId] = useState('');
 
   const showSuccess = (msg) => {
     setError('');
@@ -31,6 +33,8 @@ export default function IdentitySyncTab({
       const resp = await api.get(`/group-settings/${groupId}/unified-migration-preview`, token);
       if (!resp.success) throw new Error(resp.message || 'Failed to preview migration');
       setPreview(resp.data);
+      setOauthModeChoice('single');
+      setSelectedOAuthAppId(resp.data?.oauth_apps?.[0]?.id || '');
       setShowPreviewModal(true);
     } catch (err) {
       setError(err.message || 'Failed to load migration preview');
@@ -45,7 +49,11 @@ export default function IdentitySyncTab({
     try {
       const resp = await api.put(
         `/group-settings/${groupId}/account-mode`,
-        { account_mode: 'unified_account' },
+        {
+          account_mode: 'unified_account',
+          oauth_mode: oauthModeChoice,
+          selected_oauth_app_id: oauthModeChoice === 'single' ? (selectedOAuthAppId || undefined) : undefined,
+        },
         token
       );
       if (!resp.success) throw new Error(resp.message || 'Migration failed');
@@ -63,7 +71,7 @@ export default function IdentitySyncTab({
   };
 
   const switchToPerApp = async () => {
-    if (!window.confirm('Switch back to Per-App Account Mode? Existing group_accounts records remain preserved.')) {
+    if (!window.confirm('Switch back to Per-App Account Mode? The group Google Client ID will be copied to all apps in this group.')) {
       return;
     }
     setBusy(true);
@@ -143,7 +151,7 @@ export default function IdentitySyncTab({
               Account Architecture
             </h3>
             <p className="text-xs text-slate-500 mt-1">
-              Decide whether member apps use one Meta-style canonical account (<code>group_accounts</code>) or separate per-app user rows with optional field syncing.
+              Decide whether member apps use one unified canonical account (<code>group_accounts</code>) or separate per-app user rows with optional field syncing.
             </p>
           </div>
           <span
@@ -183,7 +191,7 @@ export default function IdentitySyncTab({
             }`}
           >
             <div className="font-bold text-sm text-slate-900 flex items-center gap-2">
-              Unified Group Account (Meta-Style)
+              Unified Group Account
               {busy && <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600" />}
             </div>
             <p className="text-xs text-slate-600 mt-1">
@@ -299,7 +307,48 @@ export default function IdentitySyncTab({
               </div>
             </div>
 
-            {preview.has_conflicts && (
+            {preview.has_oauth_conflict && Array.isArray(preview.oauth_apps) && (
+              <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-xs text-indigo-950 space-y-2">
+                <div className="font-bold">Google OAuth Client ID Strategy:</div>
+                <p className="text-[11px] text-indigo-800">
+                  Member apps currently have different Google Client IDs. Choose one shared Client ID (recommended) or keep separate per-app Client IDs:
+                </p>
+                <div className="space-y-1.5">
+                  {preview.oauth_apps.map((app) => (
+                    <label
+                      key={app.id}
+                      className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-indigo-200 cursor-pointer"
+                    >
+                      <input
+                        type="radio"
+                        name="selected_oauth_choice"
+                        checked={oauthModeChoice === 'single' && selectedOAuthAppId === app.id}
+                        onChange={() => {
+                          setOauthModeChoice('single');
+                          setSelectedOAuthAppId(app.id);
+                        }}
+                        className="text-indigo-600"
+                      />
+                      <span className="font-semibold text-slate-900">Single: {app.app_name}</span>
+                      <span className="font-mono text-[11px] text-slate-500 truncate">{app.google_client_id}</span>
+                    </label>
+                  ))}
+                  <label className="flex items-center gap-2 bg-white px-3 py-2 rounded-lg border border-indigo-200 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="selected_oauth_choice"
+                      checked={oauthModeChoice === 'per_app'}
+                      onChange={() => setOauthModeChoice('per_app')}
+                      className="text-indigo-600"
+                    />
+                    <span className="font-semibold text-slate-900">Keep Per-App Google Client IDs</span>
+                    <span className="text-[11px] text-slate-500">(each app keeps its own consent screen / mobile ID)</span>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            {preview.username_conflicts?.length > 0 && (
               <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1">
                 <div className="font-bold">Username collisions detected ({preview.username_conflicts.length}):</div>
                 <p>Colliding usernames will be cleared on secondary accounts so migration can succeed safely:</p>

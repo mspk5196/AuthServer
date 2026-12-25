@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 const API_BASE = (import.meta.env.VITE_ACCOUNT_CENTER_API_BASE_URL || '').replace(/\/$/, '');
 
@@ -37,6 +37,7 @@ export default function App() {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const googleBtnRef = useRef(null);
 
   // Change password state
   const [currentPassword, setCurrentPassword] = useState('');
@@ -103,6 +104,66 @@ export default function App() {
     if (!accessToken) return;
     loadOverview();
   }, [accessToken]);
+
+  useEffect(() => {
+    if (overview || !config?.google_client_id || config.account_mode !== 'unified_account') return;
+
+    let cancelled = false;
+    const renderGoogleButton = () => {
+      if (cancelled || !window.google?.accounts?.id || !googleBtnRef.current) return;
+      window.google.accounts.id.initialize({
+        client_id: config.google_client_id,
+        callback: async (response) => {
+          if (!response?.credential) return;
+          setLoggingIn(true);
+          setError('');
+          try {
+            const res = await fetch(`${API_BASE}/api/v1/account-center/public/google`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                slug: slug || undefined,
+                host: window.location.hostname,
+                id_token: response.credential,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.success) throw new Error(data.message || 'Google sign-in failed');
+            sessionStorage.setItem('ac_access_token', data.data.access_token);
+            sessionStorage.setItem('ac_api_key', data.data.api_key);
+            setAccessToken(data.data.access_token);
+            setApiKey(data.data.api_key);
+          } catch (err) {
+            setError(err.message);
+          } finally {
+            setLoggingIn(false);
+          }
+        },
+      });
+      googleBtnRef.current.innerHTML = '';
+      window.google.accounts.id.renderButton(googleBtnRef.current, {
+        theme: 'outline',
+        size: 'large',
+        width: '360',
+        text: 'continue_with',
+      });
+    };
+
+    if (window.google?.accounts?.id) {
+      renderGoogleButton();
+      return () => { cancelled = true; };
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = renderGoogleButton;
+    document.head.appendChild(script);
+    return () => {
+      cancelled = true;
+    };
+  }, [overview, config?.google_client_id, config?.account_mode, slug]);
 
   const applyBranding = (branding = {}, fallbackName = 'Account Center') => {
     const root = document.documentElement;
@@ -393,32 +454,54 @@ export default function App() {
             {error ? <div className="ac-alert ac-alert-error">{error}</div> : null}
             {notice ? <div className="ac-alert ac-alert-success">{notice}</div> : null}
             {config.account_mode === 'unified_account' ? (
-              <form onSubmit={handleDirectLogin} style={{ marginTop: 14 }}>
-                <div style={{ marginBottom: 12 }}>
-                  <label className="ac-label">Email or Username</label>
-                  <input
-                    className="ac-input"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    required
-                  />
-                </div>
-                <div style={{ marginBottom: 16 }}>
-                  <label className="ac-label">Password</label>
-                  <input
-                    className="ac-input"
-                    type="password"
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="Enter password"
-                    required
-                  />
-                </div>
-                <button type="submit" className="ac-btn" style={{ width: '100%' }} disabled={loggingIn}>
-                  {loggingIn ? 'Signing in...' : `Sign in to ${displayName}`}
-                </button>
-              </form>
+              <div>
+                <form onSubmit={handleDirectLogin} style={{ marginTop: 14 }}>
+                  <div style={{ marginBottom: 12 }}>
+                    <label className="ac-label">Email or Username</label>
+                    <input
+                      className="ac-input"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      required
+                    />
+                  </div>
+                  <div style={{ marginBottom: 16 }}>
+                    <label className="ac-label">Password</label>
+                    <input
+                      className="ac-input"
+                      type="password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter password"
+                      required
+                    />
+                  </div>
+                  <button type="submit" className="ac-btn" style={{ width: '100%' }} disabled={loggingIn}>
+                    {loggingIn ? 'Signing in...' : `Sign in to ${displayName}`}
+                  </button>
+                </form>
+
+                {config.google_client_id ? (
+                  <div style={{ marginTop: 16 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginBottom: 14,
+                        color: 'var(--ac-muted)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <span style={{ flex: 1, height: 1, background: 'var(--ac-border)' }} />
+                      <span>or</span>
+                      <span style={{ flex: 1, height: 1, background: 'var(--ac-border)' }} />
+                    </div>
+                    <div ref={googleBtnRef} style={{ display: 'flex', justifyContent: 'center' }} />
+                  </div>
+                ) : null}
+              </div>
             ) : (
               <p style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
                 This group uses Per-App mode. Open Account Center from a signed-in app or enable Unified Group Account mode in CPanel.
@@ -636,9 +719,17 @@ export default function App() {
       )}
 
       <footer className="ac-footer">
-        {branding.footer_text ? <span>{branding.footer_text}</span> : <span>Secured by MSPK™ Auth Platform</span>}
-        {termsHref ? <a href={termsHref} target="_blank" rel="noreferrer">Terms</a> : null}
-        {privacyHref ? <a href={privacyHref} target="_blank" rel="noreferrer">Privacy</a> : null}
+        {branding.footer_text ? (
+          <span>{branding.footer_text} • Account Center powered by MSPK™ Apps Auth Platform</span>
+        ) : (
+          <span>Account Center powered by MSPK™ Apps Auth Platform</span>
+        )}
+        <a href={termsHref || 'https://authservices.mspkapps.in/terms'} target="_blank" rel="noreferrer">
+          Terms
+        </a>
+        <a href={privacyHref || 'https://authservices.mspkapps.in/privacy'} target="_blank" rel="noreferrer">
+          Privacy
+        </a>
         {branding.support_email ? <a href={`mailto:${branding.support_email}`}>Support</a> : null}
       </footer>
     </div>

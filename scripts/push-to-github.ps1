@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.7.0"
+$env:VERSION = "v1.7.1"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Implemented cloudflare for SaaS"
+git commit -m "Disabled custom domain option"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

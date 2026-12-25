@@ -2,6 +2,9 @@ import React, { useState } from 'react';
 import { Globe, Palette, CheckCircle2, AlertCircle, Trash2, ExternalLink } from 'lucide-react';
 import { api } from '../../../services/api';
 
+// Set to true once an edge VPS / public IP + Caddy On-Demand TLS is active
+const SHOW_CUSTOM_DOMAIN_UI = false;
+
 const DEFAULT_BRANDING = {
   display_name: '',
   logo_url: '',
@@ -557,7 +560,8 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
         </div>
       </form>
 
-      {/* 3. Custom Domain */}
+      {/* 3. Custom Domain (hidden until VPS / public IP edge is ready) */}
+      {SHOW_CUSTOM_DOMAIN_UI && (
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -644,6 +648,7 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

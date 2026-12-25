@@ -1099,4 +1099,70 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
       else process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID = prevCid;
     }
   });
+
+  it('Account Center enforces group MFA during login and verifyAccountCenterMFA completes sign-in', async () => {
+    const bcrypt = require('bcryptjs');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { generateSecret, generateTOTP } = require('../src/utils/totp');
+    const { mfaEncryptAES } = require('../src/utils/decryptAES');
+
+    const secret = generateSecret();
+    const encrypted = mfaEncryptAES(secret);
+    const pwHash = await bcrypt.hash('SecretPass123!', 4);
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('SELECT id, api_key, app_name FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123', app_name: 'App One' }] };
+      }
+      if (sql.includes('SELECT id, api_key FROM dev_apps WHERE id = $1')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123' }] };
+      }
+      if (sql.includes('SELECT * FROM group_accounts')) {
+        return {
+          rows: [{
+            id: 'ga-1',
+            email: 'mfa@example.com',
+            name: 'MFA User',
+            password_hash: pwHash,
+            mfa_enabled: true,
+            is_blocked: false,
+          }],
+        };
+      }
+      if (sql.includes('SELECT id, email, name FROM group_accounts WHERE id = $1')) {
+        return { rows: [{ id: 'ga-1', email: 'mfa@example.com', name: 'MFA User' }] };
+      }
+      if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+        return { rows: [{ id: 'u-1', app_id: 'app-1', group_account_id: 'ga-1', email: 'mfa@example.com' }] };
+      }
+      if (sql.includes('FROM users u') && sql.includes('LEFT JOIN app_groups ag')) {
+        return { rows: [{ group_account_id: 'ga-1', account_mode: 'unified_account', group_mfa_enabled: true }] };
+      }
+      if (sql.includes('FROM group_account_mfa')) {
+        return { rows: [{ mfa_enabled: true, secret_encrypted: encrypted, backup_codes: [] }] };
+      }
+      return { rows: [] };
+    };
+
+    const loginRes = createMockRes();
+    await accountCenter.publicAccountCenterLogin(
+      { headers: {}, body: { slug: 'mspk-apps', email: 'mfa@example.com', password: 'SecretPass123!' } },
+      loginRes
+    );
+    assert.equal(loginRes.statusCode, 200);
+    assert.equal(loginRes.body.mfa_required, true);
+    assert.ok(loginRes.body.mfa_token);
+
+    const verifyRes = createMockRes();
+    await accountCenter.verifyAccountCenterMFA(
+      { headers: {}, body: { mfa_token: loginRes.body.mfa_token, code: generateTOTP(secret) } },
+      verifyRes
+    );
+    assert.equal(verifyRes.statusCode, 200);
+    assert.equal(verifyRes.body.success, true);
+    assert.ok(verifyRes.body.data.access_token);
+  });
 });

@@ -625,6 +625,25 @@ const verifyAccessToken = async (req, res) => {
         message: 'User account is blocked'
       });
     }
+
+    if (user.group_account_id && decoded.iat) {
+      try {
+        const gaRes = await pool.query(
+          `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
+           FROM group_accounts ga WHERE ga.id = $1`,
+          [user.group_account_id]
+        );
+        const validAfter = gaRes.rows[0]?.tokens_valid_after;
+        if (validAfter && decoded.iat * 1000 < new Date(validAfter).getTime()) {
+          return res.status(200).json({
+            success: true,
+            valid: false,
+            reason: 'revoked',
+            message: 'Session has been logged out across all apps'
+          });
+        }
+      } catch (_) {}
+    }
     // console.log    console.log('Token true');
 
     return res.status(200).json({

@@ -7,6 +7,7 @@ const QRCode = require('qrcode');
 const pool = require('../config/db');
 const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
 const { generateSecret, verifyTOTP, generateOtpAuthUri, generateBackupCodes } = require('../utils/totp');
+const { verifyUserMFA } = require('../utils/mfaHelper');
 const {
   DEFAULT_BRANDING,
   sanitizeBrandingConfig,
@@ -60,7 +61,81 @@ const authenticateEndUser = async (req, res) => {
     res.status(403).json({ success: false, message: 'Account is blocked' });
     return null;
   }
+
+  // Enforce global logout (tokens_valid_after) on unified group accounts
+  if (user.group_account_id && decoded.iat) {
+    try {
+      const gaValidRes = await pool.query(
+        `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
+         FROM group_accounts ga WHERE ga.id = $1`,
+        [user.group_account_id]
+      );
+      const validAfter = gaValidRes.rows[0]?.tokens_valid_after;
+      if (validAfter && decoded.iat * 1000 < new Date(validAfter).getTime()) {
+        res.status(401).json({ success: false, message: 'Session has been revoked. Please sign in again.' });
+        return null;
+      }
+    } catch (_) {
+      // Ignore if column doesn't exist
+    }
+  }
+
   return { user, decoded };
+};
+
+/**
+ * Check if MFA is enabled on a group_account (or on any linked per-app user_mfa_settings).
+ */
+const isGroupAccountMFAEnabled = async (groupAccount) => {
+  if (!groupAccount) return false;
+  if (groupAccount.mfa_enabled) return true;
+
+  try {
+    const gmfaRes = await pool.query(
+      'SELECT mfa_enabled FROM group_account_mfa WHERE group_account_id = $1 LIMIT 1',
+      [groupAccount.id]
+    );
+    if (gmfaRes.rows[0]?.mfa_enabled) return true;
+
+    // Sync any existing per-app user MFA into group_account_mfa so app 2FA also protects Account Center
+    const appMfaRes = await pool.query(
+      `SELECT ums.mfa_enabled, ums.secret_encrypted, ums.backup_codes, ums.confirmed_at
+       FROM user_mfa_settings ums
+       JOIN users u ON ums.user_id = u.id
+       WHERE u.group_account_id = $1 AND ums.mfa_enabled = true
+       LIMIT 1`,
+      [groupAccount.id]
+    );
+    if (appMfaRes.rows.length > 0) {
+      const m = appMfaRes.rows[0];
+      await pool.query(
+        `INSERT INTO group_account_mfa (
+           group_account_id, mfa_enabled, secret_encrypted, backup_codes, confirmed_at, created_at, updated_at
+         ) VALUES ($1, true, $2, $3::jsonb, $4, NOW(), NOW())
+         ON CONFLICT (group_account_id) DO NOTHING`,
+        [groupAccount.id, m.secret_encrypted, JSON.stringify(m.backup_codes || []), m.confirmed_at || new Date()]
+      );
+      await pool.query('UPDATE group_accounts SET mfa_enabled = true, updated_at = NOW() WHERE id = $1', [
+        groupAccount.id,
+      ]);
+      return true;
+    }
+  } catch (_) {
+    // Best effort
+  }
+  return false;
+};
+
+const recordAccountCenterLogin = async ({ userId, appId, method, req }) => {
+  try {
+    await pool.query(
+      `INSERT INTO user_login_history (user_id, app_id, login_method, ip_address, user_agent, login_time, created_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+      [userId, appId, method, req?.ip || null, req?.headers?.['user-agent'] || null]
+    );
+  } catch (_) {
+    // Best-effort session audit
+  }
 };
 
 /**
@@ -368,6 +443,18 @@ const logoutAllApps = async (req, res) => {
     const { user } = auth;
 
     let deletedCount = 0;
+    if (user.group_account_id) {
+      try {
+        await pool.query(
+          'UPDATE group_accounts SET tokens_valid_after = NOW(), updated_at = NOW() WHERE id = $1',
+          [user.group_account_id]
+        );
+        deletedCount = 1;
+      } catch (e) {
+        if (e.code !== '42703') throw e;
+      }
+    }
+
     try {
       if (user.group_account_id) {
         const delRes = await pool.query(
@@ -377,14 +464,13 @@ const logoutAllApps = async (req, res) => {
              AND u.group_account_id = $1`,
           [user.group_account_id]
         );
-        deletedCount = delRes.rowCount || 0;
+        deletedCount = Math.max(deletedCount, delRes.rowCount || 0);
       } else {
         const delRes = await pool.query('DELETE FROM user_refresh_tokens WHERE user_id = $1', [user.id]);
         deletedCount = delRes.rowCount || 0;
       }
     } catch (e) {
       if (e.code !== '42P01') throw e;
-      deletedCount = 0;
     }
 
     res.json({
@@ -413,11 +499,15 @@ const getAccountCenterOverview = async (req, res) => {
     if (user.group_account_id && isUnifiedGroup(groupMeta)) {
       const gaRes = await pool.query(
         `SELECT id, group_id, email, email_verified, username, name,
-                google_linked, mfa_enabled, is_blocked, created_at, updated_at
+                google_linked, mfa_enabled, is_blocked, created_at, updated_at,
+                to_jsonb(group_accounts)->>'tokens_valid_after' AS tokens_valid_after
          FROM group_accounts WHERE id = $1`,
         [user.group_account_id]
       );
       const profile = gaRes.rows[0];
+      if (profile) {
+        profile.mfa_enabled = await isGroupAccountMFAEnabled(profile);
+      }
 
       const connectedAppsRes = await pool.query(
         `SELECT da.id AS app_id, da.app_name, da.api_key, u.id AS user_id,
@@ -430,6 +520,7 @@ const getAccountCenterOverview = async (req, res) => {
       );
 
       let activeSessions = 0;
+      let recentSessions = [];
       try {
         const sessionsRes = await pool.query(
           `SELECT COUNT(*)::int AS active_sessions
@@ -441,6 +532,28 @@ const getAccountCenterOverview = async (req, res) => {
         activeSessions = sessionsRes.rows[0]?.active_sessions || 0;
       } catch (e) {
         if (e.code !== '42P01') throw e;
+      }
+
+      try {
+        const cutoff = profile?.tokens_valid_after
+          ? new Date(profile.tokens_valid_after)
+          : new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        const histRes = await pool.query(
+          `SELECT DISTINCT ON (ulh.app_id, ulh.ip_address, ulh.user_agent)
+                  ulh.app_id, da.app_name, ulh.login_method,
+                  ulh.ip_address::text AS ip_address, ulh.user_agent, ulh.login_time
+           FROM user_login_history ulh
+           JOIN users u ON ulh.user_id = u.id
+           JOIN dev_apps da ON ulh.app_id = da.id
+           WHERE u.group_account_id = $1 AND ulh.login_time > $2
+           ORDER BY ulh.app_id, ulh.ip_address, ulh.user_agent, ulh.login_time DESC
+           LIMIT 20`,
+          [user.group_account_id, cutoff]
+        );
+        recentSessions = histRes.rows;
+        if (activeSessions === 0) activeSessions = recentSessions.length;
+      } catch (_) {
+        // Best-effort history lookup
       }
 
       return res.json({
@@ -456,6 +569,7 @@ const getAccountCenterOverview = async (req, res) => {
           profile,
           connected_apps: connectedAppsRes.rows,
           active_sessions: activeSessions,
+          recent_sessions: recentSessions,
         },
       });
     }
@@ -828,6 +942,34 @@ const publicAccountCenterLogin = async (req, res) => {
       groupAccount: ga,
     });
 
+    if (await isGroupAccountMFAEnabled(ga)) {
+      const mfaToken = jwt.sign(
+        {
+          purpose: 'account_center_mfa',
+          userId: membership.id,
+          appId: primaryApp.id,
+          groupAccountId: ga.id,
+          groupId: group.id,
+          method: 'account_center',
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: '5m' }
+      );
+      return res.json({
+        success: true,
+        mfa_required: true,
+        mfa_token: mfaToken,
+        message: 'Two-factor authentication code required',
+      });
+    }
+
+    await recordAccountCenterLogin({
+      userId: membership.id,
+      appId: primaryApp.id,
+      method: 'account_center',
+      req,
+    });
+
     const token = jwt.sign(
       { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
       process.env.JWT_SECRET,
@@ -1026,6 +1168,34 @@ const publicAccountCenterGoogleLogin = async (req, res) => {
       groupAccount: ga,
     });
 
+    if (await isGroupAccountMFAEnabled(ga)) {
+      const mfaToken = jwt.sign(
+        {
+          purpose: 'account_center_mfa',
+          userId: membership.id,
+          appId: primaryApp.id,
+          groupAccountId: ga.id,
+          groupId: group.id,
+          method: 'google',
+        },
+        process.env.JWT_SECRET,
+        { expiresIn: '5m' }
+      );
+      return res.json({
+        success: true,
+        mfa_required: true,
+        mfa_token: mfaToken,
+        message: 'Two-factor authentication code required',
+      });
+    }
+
+    await recordAccountCenterLogin({
+      userId: membership.id,
+      appId: primaryApp.id,
+      method: 'google',
+      req,
+    });
+
     const token = jwt.sign(
       { userId: membership.id, appId: primaryApp.id, email: membership.email, groupAccountId: ga.id },
       process.env.JWT_SECRET,
@@ -1051,10 +1221,80 @@ const publicAccountCenterGoogleLogin = async (req, res) => {
   }
 };
 
+/**
+ * Verify 2FA code for Hosted Account Center sign-in.
+ * POST /account-center/public/mfa/verify
+ */
+const verifyAccountCenterMFA = async (req, res) => {
+  try {
+    const { mfa_token, code } = req.body || {};
+    if (!mfa_token || !code) {
+      return res.status(400).json({ success: false, message: 'MFA token and verification code are required' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(mfa_token, process.env.JWT_SECRET);
+    } catch (_) {
+      return res.status(401).json({ success: false, message: 'MFA session expired. Please sign in again.' });
+    }
+
+    if (decoded.purpose !== 'account_center_mfa' || !decoded.userId || !decoded.appId) {
+      return res.status(401).json({ success: false, message: 'Invalid MFA challenge token' });
+    }
+
+    const verifyRes = await verifyUserMFA(decoded.userId, code);
+    if (!verifyRes.valid) {
+      return res.status(401).json({ success: false, message: verifyRes.message || 'Invalid 2FA code' });
+    }
+
+    const appRes = await pool.query('SELECT id, api_key FROM dev_apps WHERE id = $1', [decoded.appId]);
+    const gaRes = await pool.query('SELECT id, email, name FROM group_accounts WHERE id = $1', [
+      decoded.groupAccountId,
+    ]);
+    const appRow = appRes.rows[0];
+    const gaRow = gaRes.rows[0];
+    if (!appRow || !gaRow) {
+      return res.status(404).json({ success: false, message: 'Account or application not found' });
+    }
+
+    await recordAccountCenterLogin({
+      userId: decoded.userId,
+      appId: decoded.appId,
+      method: decoded.method || 'account_center',
+      req,
+    });
+
+    const token = jwt.sign(
+      { userId: decoded.userId, appId: decoded.appId, email: gaRow.email, groupAccountId: gaRow.id },
+      process.env.JWT_SECRET,
+      { expiresIn: 3600 }
+    );
+
+    res.json({
+      success: true,
+      data: {
+        access_token: token,
+        api_key: appRow.api_key,
+        user: {
+          id: decoded.userId,
+          group_account_id: gaRow.id,
+          email: gaRow.email,
+          name: gaRow.name,
+        },
+      },
+    });
+  } catch (err) {
+    console.error('verifyAccountCenterMFA error:', err);
+    res.status(500).json({ success: false, message: 'MFA verification failed' });
+  }
+};
+
 module.exports = {
   getPublicAccountCenterConfig,
   publicAccountCenterLogin,
   publicAccountCenterGoogleLogin,
+  verifyAccountCenterMFA,
   allowTlsDomain,
   createSsoTicket,
   redeemSsoTicket,

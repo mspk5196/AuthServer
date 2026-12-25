@@ -37,6 +37,8 @@ export default function App() {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState('');
+  const [mfaChallengeCode, setMfaChallengeCode] = useState('');
   const googleBtnRef = useRef(null);
 
   // Change password state
@@ -129,6 +131,11 @@ export default function App() {
             });
             const data = await res.json();
             if (!res.ok || !data.success) throw new Error(data.message || 'Google sign-in failed');
+            if (data.mfa_required && data.mfa_token) {
+              setMfaChallengeToken(data.mfa_token);
+              setMfaChallengeCode('');
+              return;
+            }
             sessionStorage.setItem('ac_access_token', data.data.access_token);
             sessionStorage.setItem('ac_api_key', data.data.api_key);
             setAccessToken(data.data.access_token);
@@ -225,11 +232,42 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) throw new Error(data.message || 'Sign-in failed');
+      if (data.mfa_required && data.mfa_token) {
+        setMfaChallengeToken(data.mfa_token);
+        setMfaChallengeCode('');
+        setLoginPassword('');
+        return;
+      }
       sessionStorage.setItem('ac_access_token', data.data.access_token);
       sessionStorage.setItem('ac_api_key', data.data.api_key);
       setAccessToken(data.data.access_token);
       setApiKey(data.data.api_key);
       setLoginPassword('');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoggingIn(false);
+    }
+  };
+
+  const handleVerifyLoginMFA = async (e) => {
+    e.preventDefault();
+    setLoggingIn(true);
+    setError('');
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/public/mfa/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mfa_token: mfaChallengeToken, code: mfaChallengeCode }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid 2FA code');
+      setMfaChallengeToken('');
+      setMfaChallengeCode('');
+      sessionStorage.setItem('ac_access_token', data.data.access_token);
+      sessionStorage.setItem('ac_api_key', data.data.api_key);
+      setAccessToken(data.data.access_token);
+      setApiKey(data.data.api_key);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -454,6 +492,39 @@ export default function App() {
             {error ? <div className="ac-alert ac-alert-error">{error}</div> : null}
             {notice ? <div className="ac-alert ac-alert-success">{notice}</div> : null}
             {config.account_mode === 'unified_account' ? (
+              mfaChallengeToken ? (
+                <form onSubmit={handleVerifyLoginMFA} style={{ marginTop: 14 }}>
+                  <p style={{ fontSize: 13, color: 'var(--ac-muted)', marginTop: 0 }}>
+                    Enter the 6-digit code from your authenticator app (or a recovery backup code) to continue.
+                  </p>
+                  <div style={{ marginBottom: 16 }}>
+                    <label className="ac-label">2FA Verification Code</label>
+                    <input
+                      className="ac-input"
+                      value={mfaChallengeCode}
+                      onChange={(e) => setMfaChallengeCode(e.target.value)}
+                      placeholder="123456"
+                      autoFocus
+                      required
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="ac-btn ac-btn-secondary"
+                      onClick={() => {
+                        setMfaChallengeToken('');
+                        setMfaChallengeCode('');
+                      }}
+                    >
+                      Back
+                    </button>
+                    <button type="submit" className="ac-btn" style={{ flex: 1 }} disabled={loggingIn}>
+                      {loggingIn ? 'Verifying...' : 'Verify & Sign In'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
               <div>
                 <form onSubmit={handleDirectLogin} style={{ marginTop: 14 }}>
                   <div style={{ marginBottom: 12 }}>
@@ -502,6 +573,7 @@ export default function App() {
                   </div>
                 ) : null}
               </div>
+              )
             ) : (
               <p style={{ fontSize: 12, color: 'var(--ac-muted)' }}>
                 This group uses Per-App mode. Open Account Center from a signed-in app or enable Unified Group Account mode in CPanel.
@@ -707,6 +779,22 @@ export default function App() {
                     <p style={{ fontSize: 13, color: 'var(--ac-muted)', marginTop: 0 }}>
                       {overview.active_sessions} active session(s) across your connected apps.
                     </p>
+                    {Array.isArray(overview.recent_sessions) && overview.recent_sessions.length > 0 ? (
+                      <div style={{ marginBottom: 14 }}>
+                        {overview.recent_sessions.map((s, idx) => (
+                          <div key={idx} className="ac-app-row" style={{ padding: '10px 12px' }}>
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                                {s.app_name || 'App'} <span className="ac-badge">{s.login_method}</span>
+                              </div>
+                              <div style={{ fontSize: 11, color: 'var(--ac-muted)' }}>
+                                {s.ip_address || 'Unknown IP'} • {s.login_time ? new Date(s.login_time).toLocaleString() : ''}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                     <button type="button" className="ac-btn ac-btn-danger" onClick={handleLogoutAll}>
                       Log Out of All Apps
                     </button>

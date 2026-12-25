@@ -36,6 +36,7 @@ router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
 router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
 router.post('/account-center/public/login', accountCenter.publicAccountCenterLogin);
 router.post('/account-center/public/google', accountCenter.publicAccountCenterGoogleLogin);
+router.post('/account-center/public/mfa/verify', accountCenter.verifyAccountCenterMFA);
 
 // Browser-safe Account Center routes (authenticated by end-user Bearer JWT, no API key/secret needed)
 router.get('/account-center/me/overview', accountCenter.getAccountCenterOverview);

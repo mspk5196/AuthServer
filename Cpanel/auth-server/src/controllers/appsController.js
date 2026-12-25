@@ -828,8 +828,9 @@ const requestAppDeletion = async (req, res) => {
       }
     );
 
-    const baseUrl = process.env.BACKEND_URL || '';
-    const confirmationUrl = `${baseUrl}/api/developer/apps/confirm-delete/${token}`;
+    const baseUrl = (process.env.BACKEND_URL || '').replace(/\/$/, '');
+    const apiVersion = process.env.API_VERSION || 'v1';
+    const confirmationUrl = `${baseUrl}/api/${apiVersion}/developer/apps/confirm-delete/${token}`;
 
     // Send confirmation email
     sendDevEmail({

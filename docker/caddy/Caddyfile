@@ -1,0 +1,31 @@
+{
+  # ACME contact email (set CADDY_ACME_EMAIL in container env or replace below)
+  email {$CADDY_ACME_EMAIL:ci@mspkapps.in}
+
+  on_demand_tls {
+    # cpanel-backend verifies that the requested hostname is a verified custom_account_domain
+    ask http://cpanel-backend:5000/api/v1/internal/tls/allow-domain
+  }
+}
+
+# Custom domains for Group Account Centers (e.g. accounts.customer.com)
+https:// {
+  tls {
+    on_demand
+  }
+
+  reverse_proxy account-center-frontend:80 {
+    header_up Host {host}
+    header_up X-Forwarded-Host {host}
+    header_up X-Forwarded-Proto {scheme}
+  }
+}
+
+# Optional: if Caddy also fronts *.mspkapps.in on 80/443, forward to host/container Nginx:
+# *.mspkapps.in {
+#   reverse_proxy http://host.docker.internal:8080 {
+#     header_up Host {host}
+#     header_up X-Forwarded-Host {host}
+#     header_up X-Forwarded-Proto {scheme}
+#   }
+# }

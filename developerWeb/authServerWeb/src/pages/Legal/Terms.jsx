@@ -66,35 +66,46 @@ const Terms = () => {
           ) : (
             <>
               <p className="text-base text-slate-800 font-medium">
-                These terms describe how you may use the MSPK™ Auth Platform and related services.
-                By creating a developer account or using our APIs, you agree to comply with these terms.
+                These Terms &amp; Conditions govern your use of the MSPK™ Auth Platform, Developer CPanel, official SDKs (Node.js, Go, Python, Spring Boot, Auth Proxy), and the hosted End-User Account Center (<code>accounts.mspkapps.in</code>), operated by MSPK™ Apps. By creating an account or integrating our APIs, you agree to these terms.
               </p>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
                 <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                   <ShieldCheck className="w-5 h-5 text-indigo-600" />
-                  1. Use of Service
+                  1. Scope of Service &amp; Account Center
                 </h2>
                 <p>
-                  You are responsible for any applications and end-users that integrate with this authentication service.
-                  You must not use the platform for unlawful activities, abuse rate limits, or violate data
-                  protection regulations in your operating jurisdiction.
+                  MSPK™ Apps provides authentication, user management, 2FA/MFA, and OAuth federation APIs. When you enable <strong>Unified Group Account</strong> mode for an App Group, end-user identity management, unified profile updates, group-wide 2FA, cross-app SSO, and session controls are handled directly by the MSPK™ Auth Server and our hosted <strong>Account Center</strong> (<code>accounts.mspkapps.in</code>).
                 </p>
               </div>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
-                <h2 className="text-lg font-bold text-slate-900">2. Payments &amp; Subscriptions</h2>
+                <h2 className="text-lg font-bold text-slate-900">2. Developer Security Responsibilities</h2>
+                <ul className="list-disc pl-5 space-y-1.5">
+                  <li><strong>Protect Secrets:</strong> You must store <code>X-API-Secret</code> / API secrets strictly on secure backend servers or environment variables. Never embed API secrets in frontend JavaScript, mobile apps, or public repositories.</li>
+                  <li><strong>End-User Disclosures:</strong> You are responsible for maintaining accurate Privacy Policy, Terms, and support contact links for your applications and complying with applicable data protection laws.</li>
+                  <li><strong>No Misrepresentation:</strong> Account Center branding customization may only represent your legitimate brand and must not impersonate MSPK™ Apps or third parties.</li>
+                </ul>
+              </div>
+
+              <div className="border-t border-slate-100 pt-6 space-y-3">
+                <h2 className="text-lg font-bold text-slate-900">3. Acceptable Use</h2>
                 <p>
-                  Paid developer tiers are securely processed through Razorpay. All listed charges are in INR unless explicitly specified. You are responsible
-                  for maintaining valid billing credentials and applicable local taxes.
+                  You must not use the platform for unlawful activities, spam or unsolicited email campaigns, credential stuffing, bypassing rate limits or HMAC verification, or unauthorized data scraping. We reserve the right to suspend abusive applications or accounts to protect platform stability.
                 </p>
               </div>
 
               <div className="border-t border-slate-100 pt-6 space-y-3">
-                <h2 className="text-lg font-bold text-slate-900">3. Platform Changes &amp; SLA</h2>
+                <h2 className="text-lg font-bold text-slate-900">4. Payments, Subscriptions &amp; Taxes</h2>
                 <p>
-                  We continuously improve our platform. We may update these terms from time to time. Continued use of our SDKs and APIs after
-                  updates constitutes acceptance of the modified terms.
+                  Paid developer tiers are securely processed through Razorpay. All listed charges are in INR unless explicitly specified. You are responsible for maintaining valid billing credentials and applicable local taxes.
+                </p>
+              </div>
+
+              <div className="border-t border-slate-100 pt-6 space-y-3">
+                <h2 className="text-lg font-bold text-slate-900">5. Availability, Liability &amp; Updates</h2>
+                <p>
+                  The service is provided on an &ldquo;as is&rdquo; and &ldquo;as available&rdquo; basis. To the maximum extent permitted by law, MSPK™ Apps shall not be liable for indirect or consequential damages arising from third-party outages, misconfigured developer secrets, or force majeure events. We may update these terms from time to time; continued use after updates constitutes acceptance. For questions, contact <a href="mailto:support@mspkapps.in" className="text-indigo-700 font-semibold underline">support@mspkapps.in</a>.
                 </p>
               </div>
             </>

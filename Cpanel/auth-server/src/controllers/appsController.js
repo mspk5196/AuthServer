@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
 const { sendDevEmail, sendAppUserEmail } = require('../utils/emailServiceClient');
 const { Parser } = require('json2csv');
+const { reconcileAppUsersIntoUnifiedGroup } = require('../utils/groupAccountHelper');
 const {
   buildAppSupportEmailVerificationEmail,
   buildAppSupportEmailUpdateEmail,
@@ -567,7 +568,7 @@ const updateApp = async (req, res) => {
       mfa_policy,
       mfa_allowed_methods
     } = req.body;
-    const { user_edit_permissions } = req.body;
+    const { user_edit_permissions, group_id } = req.body;
 
     // Verify ownership
     const checkOwner = await pool.query(
@@ -598,6 +599,24 @@ const updateApp = async (req, res) => {
     if (typeof allow_email_signin === 'boolean') {
       updates.push(`allow_email_signin = $${paramCount++}`);
       values.push(allow_email_signin);
+    }
+    let movedToGroupId = null;
+    if (group_id !== undefined) {
+      if (group_id === null || String(group_id).trim() === '') {
+        updates.push(`group_id = NULL`);
+      } else {
+        const gId = String(group_id).trim();
+        const gCheck = await pool.query(
+          'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+          [gId, developerId]
+        );
+        if (gCheck.rows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Target group not found' });
+        }
+        updates.push(`group_id = $${paramCount++}`);
+        values.push(gId);
+        movedToGroupId = gId;
+      }
     }
     if (google_client_id !== undefined) {
       updates.push(`google_client_id = $${paramCount++}`);
@@ -715,6 +734,14 @@ const updateApp = async (req, res) => {
 
     const result = await pool.query(query, values);
 
+    if (movedToGroupId) {
+      try {
+        await reconcileAppUsersIntoUnifiedGroup(pool, { appId, groupId: movedToGroupId });
+      } catch (reconcileErr) {
+        console.warn('reconcileAppUsersIntoUnifiedGroup warning:', reconcileErr.message);
+      }
+    }
+
     res.json({
       success: true,
       message: 'App updated successfully',
@@ -801,8 +828,9 @@ const requestAppDeletion = async (req, res) => {
       }
     );
 
-    const baseUrl = process.env.BACKEND_URL || '';
-    const confirmationUrl = `${baseUrl}/api/developer/apps/confirm-delete/${token}`;
+    const baseUrl = (process.env.BACKEND_URL || '').replace(/\/$/, '');
+    const apiVersion = process.env.API_VERSION || 'v1';
+    const confirmationUrl = `${baseUrl}/api/${apiVersion}/developer/apps/confirm-delete/${token}`;
 
     // Send confirmation email
     sendDevEmail({

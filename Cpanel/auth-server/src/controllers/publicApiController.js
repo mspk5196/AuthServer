@@ -7,6 +7,31 @@ const { generateSecret, generateTOTP, verifyTOTP, generateOtpAuthUri, generateBa
 const { isUserMFAEnabled, verifyUserMFA } = require('../utils/mfaHelper');
 
 const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
+const {
+  getGroupMeta,
+  isUnifiedGroup,
+  findOrCreateGroupAccount,
+  ensureAppMembership,
+  mirrorGroupAccountToUsers,
+} = require('../utils/groupAccountHelper');
+
+/**
+ * Returns true if the unified group_account has revoked sessions after token iat.
+ */
+async function isGroupTokenRevoked(groupAccountId, decodedIat) {
+  if (!groupAccountId || !decodedIat) return false;
+  try {
+    const gaRes = await pool.query(
+      `SELECT to_jsonb(ga)->>'tokens_valid_after' AS tokens_valid_after
+       FROM group_accounts ga WHERE ga.id = $1`,
+      [groupAccountId]
+    );
+    const validAfter = gaRes.rows[0]?.tokens_valid_after;
+    return Boolean(validAfter && decodedIat * 1000 + 999 < new Date(validAfter).getTime());
+  } catch (_) {
+    return false;
+  }
+}
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const {
   buildWelcomeVerificationEmail,
@@ -23,6 +48,173 @@ const {
   buildDeveloperCustomEmail,
 } = require('../templates/emailTemplates');
 const { log, error } = require('console');
+
+/**
+ * Propagate enabled common group fields (email, username, name, password_hash, extra)
+ * to sibling app user rows in the same app_groups group.
+ */
+async function syncGroupUserFields({ groupId, userId, previousEmail, updates }) {
+  if (!groupId || !updates || Object.keys(updates).length === 0) return;
+
+  const groupRes = await pool.query(
+    `SELECT id,
+            COALESCE(use_common_email, false) AS use_common_email,
+            COALESCE(use_common_username, false) AS use_common_username,
+            COALESCE(use_common_name, false) AS use_common_name,
+            COALESCE(use_common_password, false) AS use_common_password,
+            COALESCE(use_common_extra_fields_data, false) AS use_common_extra_fields_data,
+            COALESCE(to_jsonb(app_groups)->>'account_mode', 'per_app') AS account_mode
+     FROM app_groups
+     WHERE id = $1`,
+    [groupId]
+  );
+
+  if (groupRes.rows.length === 0) return;
+  const group = groupRes.rows[0];
+
+  // Unified Account Mode (Meta-style): update canonical group_accounts and mirror to linked users
+  if (group.account_mode === 'unified_account' && userId) {
+    try {
+      const gaLink = await pool.query(
+        'SELECT to_jsonb(u)->>\'group_account_id\' AS group_account_id FROM users u WHERE u.id = $1',
+        [userId]
+      );
+      const groupAccountId = gaLink.rows[0]?.group_account_id;
+      if (groupAccountId) {
+        const gaUpdates = {};
+        const gaClauses = [];
+        const gaParams = [];
+        let gaIdx = 1;
+        if (updates.email !== undefined) {
+          gaUpdates.email = String(updates.email).trim().toLowerCase();
+          gaUpdates.email_verified = true;
+          gaClauses.push(`email = $${gaIdx++}`);
+          gaParams.push(gaUpdates.email);
+          gaClauses.push(`email_verified = true`);
+        }
+        if (updates.username !== undefined) {
+          gaUpdates.username = updates.username;
+          gaClauses.push(`username = $${gaIdx++}`);
+          gaParams.push(updates.username);
+        }
+        if (updates.name !== undefined) {
+          gaUpdates.name = updates.name;
+          gaClauses.push(`name = $${gaIdx++}`);
+          gaParams.push(updates.name);
+        }
+        if (updates.password_hash !== undefined) {
+          gaUpdates.password_hash = updates.password_hash;
+          gaClauses.push(`password_hash = $${gaIdx++}`);
+          gaParams.push(updates.password_hash);
+        }
+        if (updates.extra !== undefined && group.use_common_extra_fields_data) {
+          gaUpdates.extra = updates.extra;
+          gaClauses.push(`extra = COALESCE(extra, '{}'::jsonb) || $${gaIdx++}::jsonb`);
+          gaParams.push(JSON.stringify(updates.extra));
+        }
+        if (gaClauses.length > 0) {
+          gaParams.push(groupAccountId);
+          await pool.query(
+            `UPDATE group_accounts SET ${gaClauses.join(', ')}, updated_at = NOW() WHERE id = $${gaIdx}`,
+            gaParams
+          );
+          await mirrorGroupAccountToUsers(pool, groupAccountId, gaUpdates);
+        }
+        return;
+      }
+    } catch (_) {
+      // Fall through to legacy sync if migration 06 has not been applied
+    }
+  }
+
+  const setClauses = [];
+  const params = [];
+  let idx = 1;
+
+  if (updates.email !== undefined && group.use_common_email) {
+    setClauses.push(`email = $${idx++}`);
+    params.push(String(updates.email).trim().toLowerCase());
+  }
+  if (updates.username !== undefined && group.use_common_username) {
+    setClauses.push(`username = $${idx++}`);
+    params.push(updates.username);
+  }
+  if (updates.name !== undefined && group.use_common_name) {
+    setClauses.push(`name = $${idx++}`);
+    params.push(updates.name);
+  }
+  if (updates.password_hash !== undefined && group.use_common_password) {
+    setClauses.push(`password_hash = $${idx++}`);
+    params.push(updates.password_hash);
+  }
+  if (updates.extra !== undefined && group.use_common_extra_fields_data) {
+    setClauses.push(`extra = COALESCE(extra, '{}'::jsonb) || $${idx++}::jsonb`);
+    params.push(JSON.stringify(updates.extra));
+  }
+
+  if (setClauses.length === 0) return;
+
+  let matchEmail = previousEmail ? String(previousEmail).trim().toLowerCase() : null;
+  if (!matchEmail && userId) {
+    const uRes = await pool.query('SELECT email FROM users WHERE id = $1', [userId]);
+    if (uRes.rows.length > 0) matchEmail = String(uRes.rows[0].email).trim().toLowerCase();
+  }
+  if (!matchEmail) return;
+
+  params.push(groupId);
+  const groupParamIdx = idx++;
+  params.push(matchEmail);
+  const emailParamIdx = idx++;
+
+  if (userId) {
+    params.push(userId);
+    const userParamIdx = idx++;
+    await pool.query(
+      `UPDATE users u
+       SET ${setClauses.join(', ')}, updated_at = NOW()
+       FROM dev_apps da
+       WHERE u.app_id = da.id
+         AND da.group_id = $${groupParamIdx}
+         AND LOWER(u.email) = $${emailParamIdx}
+         AND u.id <> $${userParamIdx}`,
+      params
+    );
+  } else {
+    await pool.query(
+      `UPDATE users u
+       SET ${setClauses.join(', ')}, updated_at = NOW()
+       FROM dev_apps da
+       WHERE u.app_id = da.id
+         AND da.group_id = $${groupParamIdx}
+         AND LOWER(u.email) = $${emailParamIdx}`,
+      params
+    );
+  }
+
+  // Keep group_user_logins common_* cache in sync if rows exist
+  const gulClauses = [];
+  const gulParams = [];
+  let gIdx = 1;
+  if (updates.username !== undefined && group.use_common_username) {
+    gulClauses.push(`common_username = $${gIdx++}`);
+    gulParams.push(updates.username);
+  }
+  if (updates.name !== undefined && group.use_common_name) {
+    gulClauses.push(`common_name = $${gIdx++}`);
+    gulParams.push(updates.name);
+  }
+  if (updates.password_hash !== undefined && group.use_common_password) {
+    gulClauses.push(`common_password_hash = $${gIdx++}`);
+    gulParams.push(updates.password_hash);
+  }
+  if (gulClauses.length > 0 && userId) {
+    gulParams.push(groupId, userId);
+    await pool.query(
+      `UPDATE group_user_logins SET ${gulClauses.join(', ')} WHERE group_id = $${gIdx++} AND user_id = $${gIdx}`,
+      gulParams
+    );
+  }
+}
 
 /**
  * Middleware to verify developer credentials (dev_id)
@@ -451,6 +643,15 @@ const verifyAccessToken = async (req, res) => {
         message: 'User account is blocked'
       });
     }
+
+    if (await isGroupTokenRevoked(user.group_account_id, decoded.iat)) {
+      return res.status(200).json({
+        success: true,
+        valid: false,
+        reason: 'revoked',
+        message: 'Session has been logged out across all apps'
+      });
+    }
     // console.log    console.log('Token true');
 
     return res.status(200).json({
@@ -587,22 +788,69 @@ const registerUser = async (req, res) => {
       }
     }
 
+    // Check if app belongs to a unified group (Meta-style Account Manager)
+    const groupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    const unified = isUnifiedGroup(groupMeta);
+
     const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const normalizedUsername =
       typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : null;
     const normalizedName = typeof name === 'string' && name.trim() ? name.trim() : null;
 
-    // Create user (store extra JSONB)
-    const result = await pool.query(`
-      INSERT INTO users (
-        app_id, email, password_hash, name, username, extra,
-        email_verified, google_linked, is_blocked,
-        created_at, updated_at
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6::jsonb, false, false, false, NOW(), NOW()
-      )
-      RETURNING id, email, name, username, email_verified, created_at, extra
-    `, [app.id, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)]);
+    if (unified) {
+      const existingGa = await pool.query(
+        'SELECT id FROM group_accounts WHERE group_id = $1 AND LOWER(email) = $2 LIMIT 1',
+        [app.group_id, normalizedEmail]
+      );
+      if (existingGa.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'Email exists in group',
+          account_exists_in_group: true,
+          group_name: groupMeta.name,
+          message: `You already have a "${groupMeta.name}" account. Sign in with your existing credentials to continue.`
+        });
+      }
+    }
+
+    // Create canonical group_account if unified
+    let groupAccountId = null;
+    if (unified) {
+      const { account } = await findOrCreateGroupAccount(pool, {
+        groupId: app.group_id,
+        email: normalizedEmail,
+        emailVerified: false,
+        username: normalizedUsername,
+        name: normalizedName,
+        passwordHash: hashedPassword,
+        googleLinked: false,
+        extra: allowedExtra,
+      });
+      groupAccountId = account.id;
+    }
+
+    // Create user (store extra JSONB, link group_account_id if unified)
+    const result = groupAccountId
+      ? await pool.query(`
+          INSERT INTO users (
+            app_id, group_account_id, email, password_hash, name, username, extra,
+            email_verified, google_linked, is_blocked,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7::jsonb, false, false, false, NOW(), NOW()
+          )
+          RETURNING id, group_account_id, email, name, username, email_verified, created_at, extra
+        `, [app.id, groupAccountId, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)])
+      : await pool.query(`
+          INSERT INTO users (
+            app_id, email, password_hash, name, username, extra,
+            email_verified, google_linked, is_blocked,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6::jsonb, false, false, false, NOW(), NOW()
+          )
+          RETURNING id, email, name, username, email_verified, created_at, extra
+        `, [app.id, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)]);
 
     const user = result.rows[0];
 
@@ -702,15 +950,18 @@ const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
 
   const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
+  const tokenPayload = { userId: user.id, appId: app.id, email: user.email };
+  if (user.group_account_id) tokenPayload.groupAccountId = user.group_account_id;
+
   const accessToken = jwt.sign(
-    { userId: user.id, appId: app.id, email: user.email },
+    tokenPayload,
     process.env.JWT_SECRET,
     { expiresIn: ttl }
   );
 
   const refreshTtlSec = 30 * 24 * 60 * 60;
   const refreshToken = jwt.sign(
-    { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+    { ...tokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
     process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
     { expiresIn: refreshTtlSec }
   );
@@ -738,6 +989,7 @@ const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
     token_type: 'Bearer',
     user: {
       id: user.id,
+      group_account_id: user.group_account_id || null,
       email: user.email,
       name: user.name,
       username: user.username,
@@ -775,13 +1027,63 @@ const loginUser = async (req, res) => {
       });
     }
 
-    // Find user
+    // Unified Group Account (Meta-style) login path
+    const loginGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    let user;
+    if (isUnifiedGroup(loginGroupMeta)) {
+      const identifier = email.trim().toLowerCase();
+      const gaRes = await pool.query(
+        `SELECT * FROM group_accounts
+         WHERE group_id = $1 AND (LOWER(email) = $2 OR LOWER(username) = $2)
+         LIMIT 1`,
+        [app.group_id, identifier]
+      );
+      if (gaRes.rows.length > 0) {
+        const ga = gaRes.rows[0];
+        if (ga.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        if (ga.email_verified === false) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account not verified',
+            message: 'Your account has not been verified. Please check your email for the verification link.'
+          });
+        }
+        if (ga.password_hash === null && ga.google_linked === true) {
+          return res.status(403).json({
+            success: false,
+            error: 'You have signed up through Google OAuth. Please use Google Sign-In to log in.',
+            message: 'You have signed up through Google OAuth. Please use Google Sign-In to log in.'
+          });
+        }
+        const ok = await bcrypt.compare(password, ga.password_hash || '');
+        if (!ok) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid credentials',
+            message: 'Email or password is incorrect'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: ga,
+        });
+      }
+    }
+
+    // Standard per-app lookup (or fallback if group_accounts had no matching row yet)
+    if (!user) {
     const result = await pool.query(
       'SELECT * FROM users WHERE app_id = $1 AND (email = $2 OR username = $2)',
       [app.id, email.toLowerCase()]
     );
 
-    let user;
     if (result.rows.length === 0) {
       // If app is part of a group, attempt group-wide fallback: find a user
       // in any app within the same group and verify the password there.
@@ -839,6 +1141,39 @@ const loginUser = async (req, res) => {
       }
     } else {
       user = result.rows[0];
+    }
+    }
+
+    // Link/provision canonical group_account if unified group mode is enabled
+    const gMetaForUser = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (isUnifiedGroup(gMetaForUser) && user && !user.group_account_id) {
+      try {
+        const { account } = await findOrCreateGroupAccount(pool, {
+          groupId: app.group_id,
+          email: user.email,
+          emailVerified: true,
+          username: user.username || null,
+          name: user.name || googleUser.name || null,
+          passwordHash: user.password_hash || null,
+          googleLinked: true,
+          googleId: googleUser.sub,
+          extra: user.extra || {},
+        });
+        if (account.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: account,
+        });
+      } catch (err) {
+        console.warn('Unified Google group account link warning:', err.message);
+      }
     }
 
     // Check if user is blocked
@@ -927,8 +1262,11 @@ const loginUser = async (req, res) => {
     const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
     // Generate access token
+    const loginTokenPayload = { userId: user.id, appId: app.id, email: user.email };
+    if (user.group_account_id) loginTokenPayload.groupAccountId = user.group_account_id;
+
     const accessToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email },
+      loginTokenPayload,
       process.env.JWT_SECRET,
       { expiresIn: ttl }
     );
@@ -936,7 +1274,7 @@ const loginUser = async (req, res) => {
     // Generate refresh token (30 days)
     const refreshTtlSec = 30 * 24 * 60 * 60;
     const refreshToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      { ...loginTokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
       process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
       { expiresIn: refreshTtlSec }
     );
@@ -1055,7 +1393,7 @@ const getUserProfile = async (req, res) => {
 
     // Get user info
     const result = await pool.query(
-      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra, mfa_enabled FROM users WHERE id = $1 AND app_id = $2',
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, created_at, extra, mfa_enabled, to_jsonb(users)->>\'group_account_id\' AS group_account_id FROM users WHERE id = $1 AND app_id = $2',
       [decoded.userId, req.devApp.id]
     );
 
@@ -1064,6 +1402,14 @@ const getUserProfile = async (req, res) => {
         success: false,
         error: 'User not found',
         message: 'User does not exist'
+      });
+    }
+
+    if (await isGroupTokenRevoked(result.rows[0].group_account_id, decoded.iat)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Session revoked',
+        message: 'Session has been logged out across all apps'
       });
     }
 
@@ -1678,18 +2024,19 @@ const resetPasswordPage = async (req, res) => {
               // JS-enabled path: post without query and include token in body
               const response = await fetch(window.location.pathname, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Accept': 'application/json'
+                },
                 body: JSON.stringify({ token, new_password: password })
               });
 
               const data = await response.json();
 
               if (data.success) {
-                showMessage(data.message, 'success');
+                showMessage(data.message || 'Password reset successfully. You can now login with your new password.', 'success');
                 form.reset();
-                setTimeout(() => {
-                  window.location.href = 'about:blank';
-                }, 2000);
+                form.style.display = 'none';
               } else {
                 showMessage(data.message || 'Failed to reset password', 'error');
                 submitBtn.disabled = false;
@@ -1731,6 +2078,40 @@ const resetPasswordPage = async (req, res) => {
  * Complete password reset (POST)
  */
 const completePasswordReset = async (req, res) => {
+  const wantsJson =
+    Boolean(typeof req.is === 'function' && req.is('application/json')) ||
+    Boolean(req.headers && typeof req.headers.accept === 'string' && req.headers.accept.includes('application/json'));
+
+  const sendResetResponse = (statusCode, payload) => {
+    if (wantsJson) {
+      return res.status(statusCode).json(payload);
+    }
+    const isOk = payload.success === true;
+    const title = isOk ? 'Password Reset Successful' : 'Password Reset Failed';
+    const headingColor = isOk ? '#15803d' : '#dc3545';
+    return res.status(statusCode).send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>${title}</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 500px; margin: 60px auto; padding: 24px; text-align: center; color: #1f2937; }
+          .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 32px; box-shadow: 0 10px 30px rgba(0,0,0,0.08); }
+          h2 { color: ${headingColor}; margin-bottom: 12px; }
+          p { color: #4b5563; line-height: 1.5; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <h2>${title}</h2>
+          <p>${payload.message || 'An error occurred.'}</p>
+        </div>
+      </body>
+      </html>
+    `);
+  };
+
   try {
 
     const token = req.query.token || (req.body && req.body.token);
@@ -1745,7 +2126,7 @@ const completePasswordReset = async (req, res) => {
     }
 
     if (!token) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Reset token is required'
@@ -1753,7 +2134,7 @@ const completePasswordReset = async (req, res) => {
     }
 
     if (!new_password || new_password.length < 6) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Password must be at least 6 characters'
@@ -1763,7 +2144,7 @@ const completePasswordReset = async (req, res) => {
     // Trim whitespace that may come from form submission
     const trimmedPassword = typeof new_password === 'string' ? new_password.trim() : '';
     if (trimmedPassword.length < 6) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Validation error',
         message: 'Password must be at least 6 characters'
@@ -1780,7 +2161,7 @@ const completePasswordReset = async (req, res) => {
     `, [token]);
 
     if (result.rows.length === 0) {
-      return res.status(400).json({
+      return sendResetResponse(400, {
         success: false,
         error: 'Invalid token',
         message: 'Reset token is invalid or expired'
@@ -1812,6 +2193,13 @@ const completePasswordReset = async (req, res) => {
       [hashedPassword, resetRecord.user_id]
     );
 
+    await syncGroupUserFields({
+      groupId: resetRecord.group_id,
+      userId: resetRecord.user_id,
+      previousEmail: resetRecord.email,
+      updates: { password_hash: hashedPassword },
+    });
+
     // Mark token as used
     await pool.query(
       'UPDATE password_resets SET used = true WHERE id = $1',
@@ -1833,14 +2221,14 @@ const completePasswordReset = async (req, res) => {
       metadata: { appId: resetRecord.app_id, appName: resetRecord.app_name, event: 'reset_password_completed' }
     }).catch(err => console.error('Send verification email error:', err));
 
-    res.json({
+    return sendResetResponse(200, {
       success: true,
       message: 'Password reset successfully. You can now login with your new password.'
     });
 
   } catch (error) {
     console.error('Complete password reset error:', error);
-    res.status(500).json({
+    return sendResetResponse(500, {
       success: false,
       error: 'Reset failed',
       message: 'Failed to reset password. Please try again.'
@@ -1928,7 +2316,7 @@ const deleteAccount = async (req, res) => {
 const verifyDeleteEmail = async (req, res) => {
   try {
     const { token } = req.query;
-    const { password } = req.body;
+    const { password } = req.body || {};
 
     if (!token) {
       return res.status(400).send(`
@@ -2460,11 +2848,16 @@ const googleAuth = async (req, res) => {
 
       googleUser = await response.json();
 
-      // Collect all authorized Google Client IDs for this app (Web, Android, iOS, etc.)
+      // Collect all authorized Google Client IDs for this app (Web, Android, iOS, plus shared group OAuth)
       const allowedClientIds = new Set();
       if (app.google_client_id) allowedClientIds.add(String(app.google_client_id).trim());
       if (app.google_android_client_id) allowedClientIds.add(String(app.google_android_client_id).trim());
       if (app.google_ios_client_id) allowedClientIds.add(String(app.google_ios_client_id).trim());
+
+      const googleGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+      if (googleGroupMeta && googleGroupMeta.use_common_google_oauth && googleGroupMeta.common_google_client_id) {
+        allowedClientIds.add(String(googleGroupMeta.common_google_client_id).trim());
+      }
 
       let extraCids = app.google_client_ids;
       if (typeof extraCids === 'string') {
@@ -2594,6 +2987,38 @@ const googleAuth = async (req, res) => {
       user = userResult.rows[0];
     }
 
+    // Link/provision canonical group_account if unified group mode is enabled
+    const gMetaForUser = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (isUnifiedGroup(gMetaForUser) && user && !user.group_account_id) {
+      try {
+        const { account } = await findOrCreateGroupAccount(pool, {
+          groupId: app.group_id,
+          email: user.email,
+          emailVerified: true,
+          username: user.username || null,
+          name: user.name || googleUser.name || null,
+          passwordHash: user.password_hash || null,
+          googleLinked: true,
+          googleId: googleUser.sub,
+          extra: user.extra || {},
+        });
+        if (account.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: account,
+        });
+      } catch (err) {
+        console.warn('Unified Google group account link warning:', err.message);
+      }
+    }
+
     // Check if user is blocked
     if (user.is_blocked) {
       return res.status(403).json({
@@ -2653,8 +3078,11 @@ const googleAuth = async (req, res) => {
     const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
     // Generate access token
+    const loginTokenPayload = { userId: user.id, appId: app.id, email: user.email };
+    if (user.group_account_id) loginTokenPayload.groupAccountId = user.group_account_id;
+
     const accessToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email },
+      loginTokenPayload,
       process.env.JWT_SECRET,
       { expiresIn: ttl }
     );
@@ -2662,7 +3090,7 @@ const googleAuth = async (req, res) => {
     // Generate refresh token (30 days)
     const refreshTtlSec = 30 * 24 * 60 * 60;
     const refreshToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      { ...loginTokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
       process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
       { expiresIn: refreshTtlSec }
     );
@@ -2889,6 +3317,13 @@ const verifyEmailSetPasswordGoogleUser = async (req, res) => {
         'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
         [hashedPassword, user.id]
       );
+
+      await syncGroupUserFields({
+        groupId: user.group_id,
+        userId: user.id,
+        previousEmail: user.email,
+        updates: { password_hash: hashedPassword },
+      });
 
       // Mark verification token as used
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
@@ -3237,6 +3672,13 @@ const verifyChangePassword = async (req, res) => {
 
       await pool.query('UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2', [hashed, user.id]);
 
+      await syncGroupUserFields({
+        groupId: app.group_id,
+        userId: user.id,
+        previousEmail: user.email,
+        updates: { password_hash: hashed },
+      });
+
       await pool.query('UPDATE user_email_verifications SET used = true WHERE id = $1', [verification.id]);
 
       sendAppUserEmail({
@@ -3501,6 +3943,13 @@ const patchUserProfile = async (req, res) => {
       if (updateResult.rows.length > 0) {
         updatedUser = { ...updateResult.rows[0] };
       }
+
+      await syncGroupUserFields({
+        groupId: req.devApp.group_id,
+        userId,
+        previousEmail: user.email,
+        updates: allowed,
+      });
     }
 
     if (typeof updatedUser.extra === 'string') {
@@ -3538,6 +3987,15 @@ const confirmUserUpdate = async (req, res) => {
     if (q.rows.length === 0) return res.status(400).json({ success: false, message: 'Invalid or expired token' });
     const pending = q.rows[0];
 
+    const userCtxRes = await pool.query(
+      `SELECT u.email AS previous_email, da.group_id
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       WHERE u.id = $1`,
+      [pending.user_id]
+    );
+    const userCtx = userCtxRes.rows[0] || {};
+
     // Apply payload
     const payload = pending.payload || {};
     const updates = [];
@@ -3551,6 +4009,13 @@ const confirmUserUpdate = async (req, res) => {
     if (updates.length > 0) {
       params.push(pending.user_id);
       await pool.query(`UPDATE users SET ${updates.join(', ')}, updated_at = NOW() WHERE id = $${idx}`, params);
+
+      await syncGroupUserFields({
+        groupId: userCtx.group_id,
+        userId: pending.user_id,
+        previousEmail: userCtx.previous_email,
+        updates: payload,
+      });
     }
 
     // mark pending used
@@ -3587,6 +4052,7 @@ const getDeveloperGroups = async (req, res) => {
         name,
         description,
         use_common_google_oauth,
+        COALESCE(use_common_email, false) AS use_common_email,
         use_common_username,
         use_common_name,
         use_common_password,
@@ -4226,9 +4692,9 @@ const refreshUserToken = async (req, res) => {
       });
     }
 
-    // Fetch user and check blocked
+    // Fetch user and check blocked / group-wide session revocation
     const userRes = await pool.query(
-      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, extra FROM users WHERE id = $1 AND app_id = $2',
+      'SELECT id, email, name, username, email_verified, google_linked, is_blocked, last_login, extra, to_jsonb(users)->>\'group_account_id\' AS group_account_id FROM users WHERE id = $1 AND app_id = $2',
       [decoded.userId, app.id]
     );
 
@@ -4246,6 +4712,14 @@ const refreshUserToken = async (req, res) => {
         success: false,
         error: 'Account blocked',
         message: 'User account is blocked'
+      });
+    }
+
+    if (await isGroupTokenRevoked(user.group_account_id, decoded.iat)) {
+      return res.status(401).json({
+        success: false,
+        error: 'Session revoked',
+        message: 'Session has been logged out across all apps'
       });
     }
 
@@ -4557,6 +5031,45 @@ const getUserMFAStatus = async (req, res) => {
  * POST /:apiKey/user/mfa/setup
  * Headers: Bearer <user_token>
  */
+/**
+ * Guard per-app MFA mutations when group-wide 2FA is active on a unified group_account.
+ */
+async function blockIfGroupWideMFAActive(userId, res) {
+  try {
+    const check = await pool.query(
+      `SELECT u.group_account_id,
+              COALESCE(to_jsonb(ag)->>'account_mode', 'per_app') AS account_mode,
+              ga.mfa_enabled AS group_mfa_enabled,
+              gm.mfa_enabled AS gmfa_enabled
+       FROM users u
+       JOIN dev_apps da ON u.app_id = da.id
+       LEFT JOIN app_groups ag ON da.group_id = ag.id
+       LEFT JOIN group_accounts ga ON u.group_account_id = ga.id
+       LEFT JOIN group_account_mfa gm ON ga.id = gm.group_account_id
+       WHERE u.id = $1`,
+      [userId]
+    );
+    const row = check.rows[0];
+    if (
+      row &&
+      row.account_mode === 'unified_account' &&
+      row.group_account_id &&
+      (row.group_mfa_enabled === true || row.gmfa_enabled === true)
+    ) {
+      res.status(409).json({
+        success: false,
+        error: 'Managed by Account Center',
+        managed_by_account_center: true,
+        message: 'Group-wide 2FA is enabled for your account. Manage or disable 2FA from your Account Center instead.',
+      });
+      return true;
+    }
+  } catch (_) {
+    // Allow per-app fallback if migration 06 not applied
+  }
+  return false;
+}
+
 const setupUserMFA = async (req, res) => {
   try {
     const token = extractUserToken(req);
@@ -4567,6 +5080,8 @@ const setupUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     const userRes = await pool.query('SELECT id, email FROM users WHERE id = $1', [decoded.userId]);
     if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
@@ -4616,6 +5131,8 @@ const confirmUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     const { code } = req.body;
     if (!code) {
@@ -4678,6 +5195,8 @@ const regenerateUserBackupCodes = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
 
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
+
     const { code } = req.body;
     if (!code) {
       return res.status(400).json({ success: false, message: 'Two-factor authentication code is required' });
@@ -4725,6 +5244,8 @@ const disableUserMFA = async (req, res) => {
     if (decoded.appId !== req.devApp.id) {
       return res.status(403).json({ success: false, message: 'Token app mismatch' });
     }
+
+    if (await blockIfGroupWideMFAActive(decoded.userId, res)) return;
 
     if (req.devApp.mfa_policy === 'enforced') {
       return res.status(400).json({

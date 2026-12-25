@@ -25,4 +25,11 @@ services:
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL}
         VITE_SUPPORT_EMAIL: ${VITE_SUPPORT_EMAIL}
-    image: mspk5196/dev-frontend:${IMAGE_TAG}
+    image: mspkapps/dev-frontend:${IMAGE_TAG}
+
+  account-center-frontend:
+    build:
+      context: ../AccountCenter
+      args:
+        VITE_ACCOUNT_CENTER_API_BASE_URL: ${VITE_ACCOUNT_CENTER_API_BASE_URL:-}
+    image: mspkapps/account-center-frontend:${IMAGE_TAG}

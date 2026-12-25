@@ -14,7 +14,14 @@ const {
   deleteExtraFieldData,
   detectCommonModeConflicts,
   enableCommonMode,
-  disableCommonMode
+  disableCommonMode,
+  getUnifiedMigrationPreview,
+  migrateGroupToUnifiedAccounts,
+  setGroupAccountMode,
+  updateAccountCenterBranding,
+  registerCustomAccountDomain,
+  verifyCustomAccountDomain,
+  removeCustomAccountDomain
 } = require('../controllers/groupSettingsController');
 
 // All routes require developer authentication
@@ -23,6 +30,15 @@ router.use(authenticateToken);
 // Group settings management
 router.get('/:groupId', getGroupSettings);
 router.put('/:groupId', updateGroupSettings);
+
+// Meta-style Unified Account Manager & Account Center white-label config
+router.get('/:groupId/unified-migration-preview', getUnifiedMigrationPreview);
+router.put('/:groupId/account-mode', setGroupAccountMode);
+router.post('/:groupId/migrate-unified-accounts', migrateGroupToUnifiedAccounts);
+router.put('/:groupId/account-center-branding', updateAccountCenterBranding);
+router.post('/:groupId/account-domain', registerCustomAccountDomain);
+router.post('/:groupId/account-domain/verify', verifyCustomAccountDomain);
+router.delete('/:groupId/account-domain', removeCustomAccountDomain);
 
 // User management in group
 router.get('/:groupId/users', getGroupUsersWithStatus);

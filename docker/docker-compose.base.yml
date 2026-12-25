@@ -33,6 +33,12 @@ services:
     restart: always
     networks: [webnet]
 
+  account-center-frontend:
+    container_name: account-center-frontend
+    image: mspkapps/account-center-frontend:${IMAGE_TAG}
+    restart: always
+    networks: [webnet]
+
 networks:
   webnet:
     external: true

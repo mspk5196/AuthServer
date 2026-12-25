@@ -368,6 +368,8 @@ describe('CPanel Auth Server — Login, Password Reset & MFA Controllers', () =>
       {
         query: { token: insertedResetToken },
         body: { new_password: 'NewSecurePassword123' },
+        headers: { accept: 'application/json' },
+        is: () => true,
       },
       completeRes
     );
@@ -614,5 +616,607 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     );
 
     assert.equal(nextCalled, true);
+  });
+
+  it('resetPasswordPage and completePasswordReset handle both JSON fetch and native HTML form POST', async () => {
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM password_resets pr') && sql.includes('SELECT u.email')) {
+        return { rows: [{ email: 'user@example.com', name: 'Test User', app_name: 'DemoApp' }] };
+      }
+      if (sql.includes('FROM password_resets pr')) {
+        return {
+          rows: [{
+            id: 'pr-1',
+            user_id: 'user-1',
+            password_hash: 'old-hash',
+            email: 'user@example.com',
+            app_id: 'app-1',
+            app_name: 'DemoApp',
+            support_email: 'support@example.com',
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const pageRes = createMockRes();
+    await publicApi.resetPasswordPage({ query: { token: 'tok-123' } }, pageRes);
+    assert.equal(pageRes.statusCode, 200);
+    assert.ok(pageRes.body.includes('Reset Your Password'));
+    assert.ok(!pageRes.body.includes('about:blank'));
+
+    // Native HTML form POST (no Accept: application/json) should return HTML page
+    const formPostRes = createMockRes();
+    await publicApi.completePasswordReset(
+      {
+        query: { token: 'tok-123' },
+        body: { password: 'NewPassword123!' },
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        is: () => false,
+      },
+      formPostRes
+    );
+    assert.equal(formPostRes.statusCode, 200);
+    assert.equal(typeof formPostRes.body, 'string');
+    assert.ok(formPostRes.body.includes('Password Reset Successful'));
+  });
+
+  it('verifyDeleteEmail handles GET with undefined req.body (Express 5)', async () => {
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM user_email_verifications')) {
+        return { rows: [{ id: 'v-1', user_id: 'u-1', app_id: 'app-1' }] };
+      }
+      if (sql.includes('FROM dev_apps')) {
+        return { rows: [{ app_name: 'DemoApp', support_email: 'support@example.com' }] };
+      }
+      if (sql.includes('FROM users')) {
+        return { rows: [{ id: 'u-1', name: 'Test User', email: 'u@example.com', google_linked: false, password_hash: 'hash' }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.verifyDeleteEmail({ method: 'GET', query: { token: 'del-tok-1' }, body: undefined }, res);
+    assert.equal(res.statusCode, 200);
+    assert.ok(res.body.includes('Confirm Account Deletion'));
+  });
+
+  it('enableCommonMode includes app_id in group_user_logins and sends password reset emails', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const queries = [];
+
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM app_groups')) {
+        return { rows: [{ id: 'grp-1', name: 'Suite' }] };
+      }
+      return { rows: [] };
+    };
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        queries.push({ sql, params });
+        if (sql.includes('FROM users u') && sql.includes('LOWER(u.email) = LOWER($2)')) {
+          return { rows: [{ id: 'u-1', app_id: 'app-1' }, { id: 'u-2', app_id: 'app-2' }] };
+        }
+        if (sql.includes('SELECT id FROM group_user_logins')) {
+          return { rows: [] };
+        }
+        if (sql.includes('HAVING COUNT(DISTINCT da.id) > 1')) {
+          return {
+            rows: [{
+              email: 'shared@example.com',
+              user_id: 'u-1',
+              name: 'Shared User',
+              app_name: 'App One',
+              app_names: ['App One', 'App Two'],
+              support_email: 'support@example.com',
+              email_smtp_profile_name: null,
+            }],
+          };
+        }
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const usernameRes = createMockRes();
+    await groupSettings.enableCommonMode(
+      {
+        user: { developerId: 'dev-1' },
+        params: { groupId: 'grp-1' },
+        body: { field: 'username', resolutions: { 'shared@example.com': 'shared_user' } },
+      },
+      usernameRes
+    );
+    assert.equal(usernameRes.statusCode, 200);
+    assert.equal(usernameRes.body.success, true);
+
+    const gulInsert = queries.find((q) => q.sql.includes('INSERT INTO group_user_logins'));
+    assert.ok(gulInsert, 'Expected INSERT INTO group_user_logins');
+    assert.ok(gulInsert.sql.includes('app_id'), 'Expected app_id in group_user_logins INSERT');
+
+    const pwRes = createMockRes();
+    await groupSettings.enableCommonMode(
+      {
+        user: { developerId: 'dev-1' },
+        params: { groupId: 'grp-1' },
+        body: { field: 'password', resolutions: {} },
+      },
+      pwRes
+    );
+    assert.equal(pwRes.statusCode, 200);
+    assert.equal(pwRes.body.data.pending_password_resets, true);
+    assert.equal(pwRes.body.data.emails_queued, 1);
+  });
+
+  it('confirmUserUpdate propagates email, username, and name to sibling apps when use_common_* enabled', async () => {
+    const queries = [];
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM pending_user_updates')) {
+        return {
+          rows: [{
+            id: 'upd-1',
+            user_id: 'u-1',
+            payload: { email: 'new@example.com', username: 'new_uname', name: 'New Name' },
+          }],
+        };
+      }
+      if (sql.includes('u.email AS previous_email, da.group_id')) {
+        return { rows: [{ previous_email: 'old@example.com', group_id: 'grp-1' }] };
+      }
+      if (sql.includes('use_common_email')) {
+        return {
+          rows: [{
+            id: 'grp-1',
+            use_common_email: true,
+            use_common_username: true,
+            use_common_name: true,
+            use_common_password: false,
+            use_common_extra_fields_data: false,
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await publicApi.confirmUserUpdate({ query: { token: 'upd-tok-1' } }, res);
+    assert.equal(res.statusCode, 200);
+    assert.ok(res.body.includes('Profile changes confirmed'));
+
+    const siblingSync = queries.find(
+      (q) => q.sql.includes('UPDATE users u') && q.sql.includes('da.group_id =')
+    );
+    assert.ok(siblingSync, 'Expected sibling users update across group');
+    assert.ok(siblingSync.params.includes('new@example.com'));
+    assert.ok(siblingSync.params.includes('new_uname'));
+    assert.ok(siblingSync.params.includes('New Name'));
+    assert.ok(siblingSync.params.includes('old@example.com'));
+  });
+
+  it('sanitizeBrandingConfig and normalizeDomain strip unsafe values', () => {
+    const {
+      sanitizeBrandingConfig,
+      normalizeDomain,
+      generateGroupSlug,
+    } = require('../src/utils/groupAccountHelper');
+
+    const safe = sanitizeBrandingConfig({
+      display_name: '<b>Meta Suite</b>',
+      logo_url: 'javascript:alert(1)',
+      terms_url: 'https://example.com/terms',
+      primary_color: 'not-a-color',
+      accent_color: '#10B981',
+      layout_preset: 'evil-layout',
+      font_family: 'Comic Sans',
+      sections: { mfa: false },
+    });
+
+    assert.equal(safe.display_name, 'bMeta Suite/b');
+    assert.equal(safe.logo_url, '');
+    assert.equal(safe.terms_url, 'https://example.com/terms');
+    assert.equal(safe.primary_color, '#4f46e5');
+    assert.equal(safe.accent_color, '#10b981');
+    assert.equal(safe.layout_preset, 'sidebar-dashboard');
+    assert.equal(safe.font_family, 'Inter');
+    assert.equal(safe.sections.mfa, false);
+    assert.equal(safe.sections.connected_apps, true);
+
+    assert.equal(normalizeDomain('https://Accounts.Example.COM/path'), 'accounts.example.com');
+    assert.equal(normalizeDomain('invalid domain!'), '');
+    assert.equal(generateGroupSlug('MSPK Apps Suite!'), 'mspk-apps-suite');
+  });
+
+  it('accountCenter SSO ticket create/redeem and logoutAllApps work with unified group_accounts', async () => {
+    const jwt = require('jsonwebtoken');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { hashTicket } = require('../src/utils/groupAccountHelper');
+    const queries = [];
+    let savedHash = null;
+
+    const bearer = jwt.sign(
+      { userId: 'u-app1', appId: 'app-1', email: 'meta@example.com', groupAccountId: 'ga-1' },
+      process.env.JWT_SECRET,
+      { expiresIn: '1h' }
+    );
+
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM users u') && sql.includes('da.group_id')) {
+        return { rows: [{ id: 'u-app1', app_id: 'app-1', group_id: 'grp-1', group_account_id: 'ga-1', is_blocked: false }] };
+      }
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'Suite', account_mode: 'unified_account', mfa_policy: 'optional' }] };
+      }
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND group_id = $2')) {
+        return { rows: [{ id: 'app-2', app_name: 'App Two' }] };
+      }
+      if (sql.includes('INSERT INTO group_sso_tickets')) {
+        savedHash = params[4];
+        return { rows: [] };
+      }
+      if (sql.includes('DELETE FROM user_refresh_tokens urt')) {
+        return { rowCount: 3, rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    const ticketRes = createMockRes();
+    await accountCenter.createSsoTicket(
+      {
+        headers: { authorization: `Bearer ${bearer}` },
+        devApp: { id: 'app-1', group_id: 'grp-1' },
+        body: { target_app_id: 'app-2' },
+      },
+      ticketRes
+    );
+    assert.equal(ticketRes.statusCode, 200);
+    assert.equal(ticketRes.body.success, true);
+    assert.equal(hashTicket(ticketRes.body.data.ticket), savedHash);
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        if (sql.includes('UPDATE group_sso_tickets')) {
+          return params[0] === savedHash
+            ? { rows: [{ id: 't-1', group_account_id: 'ga-1', group_id: 'grp-1', target_app_id: 'app-2' }] }
+            : { rows: [] };
+        }
+        if (sql.includes('SELECT * FROM group_accounts WHERE id = $1')) {
+          return {
+            rows: [{
+              id: 'ga-1',
+              email: 'meta@example.com',
+              name: 'Meta User',
+              username: 'metauser',
+              email_verified: true,
+              google_linked: false,
+              mfa_enabled: true,
+              is_blocked: false,
+            }],
+          };
+        }
+        if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+          return { rows: [{ id: 'u-app2', app_id: 'app-2', group_account_id: 'ga-1', email: 'meta@example.com', name: 'Meta User', username: 'metauser', email_verified: true, google_linked: false }] };
+        }
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const redeemRes = createMockRes();
+    await accountCenter.redeemSsoTicket(
+      {
+        devApp: { id: 'app-2', group_id: 'grp-1' },
+        body: { ticket: ticketRes.body.data.ticket },
+      },
+      redeemRes
+    );
+    assert.equal(redeemRes.statusCode, 200);
+    assert.equal(redeemRes.body.success, true);
+    assert.equal(redeemRes.body.data.user.group_account_id, 'ga-1');
+    assert.ok(redeemRes.body.data.access_token);
+
+    const logoutRes = createMockRes();
+    await accountCenter.logoutAllApps(
+      {
+        headers: { authorization: `Bearer ${bearer}` },
+        devApp: { id: 'app-1', group_id: 'grp-1' },
+      },
+      logoutRes
+    );
+    assert.equal(logoutRes.statusCode, 200);
+    assert.equal(logoutRes.body.data.sessions_revoked, 3);
+  });
+
+  it('migrateGroupToUnifiedAccounts creates canonical group_accounts and links users', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const executed = [];
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups')) return { rows: [{ id: 'grp-1', name: 'My Suite' }] };
+      return { rows: [] };
+    };
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        executed.push({ sql, params });
+        if (sql.includes('SELECT u.*') && sql.includes('JOIN dev_apps da')) {
+          return {
+            rows: [
+              { id: 'u-1', email: 'One@Example.com', name: 'One', username: 'one', email_verified: true, password_hash: 'h1', mfa_enabled: false, is_blocked: false, extra: {} },
+              { id: 'u-2', email: 'one@example.com', name: 'One', username: 'one', email_verified: false, password_hash: 'h2', mfa_enabled: false, is_blocked: false, extra: {} },
+            ],
+          };
+        }
+        if (sql.includes('SELECT id FROM group_accounts')) return { rows: [] };
+        if (sql.includes('INSERT INTO group_accounts')) return { rows: [{ id: 'ga-100' }] };
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const res = createMockRes();
+    await groupSettings.migrateGroupToUnifiedAccounts(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.group_accounts_created, 1);
+    assert.equal(res.body.data.users_linked, 2);
+    assert.ok(executed.some((q) => q.sql.includes("account_mode = 'unified_account'")));
+  });
+
+  it('getGroupSettings masks OAuth client secrets and returns unique_accounts count', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups g')) {
+        return {
+          rows: [{
+            id: 'grp-1',
+            name: 'Suite',
+            account_mode: 'unified_account',
+            has_common_google_secret: true,
+            total_users: '6',
+            blocked_users_count: 0,
+          }],
+        };
+      }
+      if (sql.includes('FROM group_accounts WHERE group_id = $1')) {
+        return { rows: [{ cnt: 2, blocked: 1 }] };
+      }
+      if (sql.includes('FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', app_name: 'App One', has_google_secret: true }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await groupSettings.getGroupSettings(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.group.unique_accounts, 2);
+    assert.equal(res.body.data.group.blocked_users_count, 1);
+    assert.equal(res.body.data.group.has_common_google_secret, true);
+    assert.equal(res.body.data.group.common_google_client_secret, undefined);
+    assert.equal(res.body.data.apps[0].google_client_secret, undefined);
+    assert.equal(res.body.data.apps[0].has_google_secret, true);
+  });
+
+  it('blockUserFromGroup in unified mode blocks group_account and revokes refresh tokens', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const queries = [];
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('FROM app_groups WHERE id = $1')) {
+        return { rows: [{ id: 'grp-1' }] };
+      }
+      if (sql.includes('UNION') && sql.includes('FROM group_accounts')) {
+        return { rows: [{ id: 'ga-9' }] };
+      }
+      return { rows: [] };
+    };
+
+    const res = createMockRes();
+    await groupSettings.blockUserFromGroup(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1', userId: 'ga-9' }, body: { reason: 'Abuse' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.ok(queries.some((q) => q.sql.includes('UPDATE group_accounts SET is_blocked = true')));
+    assert.ok(queries.some((q) => q.sql.includes('DELETE FROM user_refresh_tokens urt')));
+  });
+
+  it('publicAccountCenterGoogleLogin validates platform Google token and signs in unified group_account', async () => {
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const prevCid = process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID;
+    const prevFetch = global.fetch;
+    process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID = 'platform-google-cid.apps.googleusercontent.com';
+
+    global.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        aud: 'platform-google-cid.apps.googleusercontent.com',
+        email: 'user@example.com',
+        email_verified: 'true',
+        sub: 'google-sub-123',
+      }),
+    });
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('SELECT id, api_key, app_name FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123', app_name: 'App One' }] };
+      }
+      if (sql.includes('SELECT * FROM group_accounts')) {
+        return {
+          rows: [{
+            id: 'ga-1',
+            email: 'user@example.com',
+            name: 'Google User',
+            email_verified: true,
+            google_linked: true,
+            google_id: 'google-sub-123',
+            is_blocked: false,
+          }],
+        };
+      }
+      if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+        return {
+          rows: [{
+            id: 'u-1',
+            app_id: 'app-1',
+            group_account_id: 'ga-1',
+            email: 'user@example.com',
+            name: 'Google User',
+          }],
+        };
+      }
+      return { rows: [] };
+    };
+
+    try {
+      const res = createMockRes();
+      await accountCenter.publicAccountCenterGoogleLogin(
+        { headers: {}, body: { slug: 'mspk-apps', id_token: 'mock-id-token' } },
+        res
+      );
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.success, true);
+      assert.ok(res.body.data.access_token);
+      assert.equal(res.body.data.user.group_account_id, 'ga-1');
+    } finally {
+      global.fetch = prevFetch;
+      if (prevCid === undefined) delete process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID;
+      else process.env.ACCOUNT_CENTER_GOOGLE_CLIENT_ID = prevCid;
+    }
+  });
+
+  it('Account Center enforces group MFA during login and verifyAccountCenterMFA completes sign-in', async () => {
+    const bcrypt = require('bcryptjs');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { generateSecret, generateTOTP } = require('../src/utils/totp');
+    const { mfaEncryptAES } = require('../src/utils/decryptAES');
+
+    const secret = generateSecret();
+    const encrypted = mfaEncryptAES(secret);
+    const pwHash = await bcrypt.hash('SecretPass123!', 4);
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('SELECT id, api_key, app_name FROM dev_apps')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123', app_name: 'App One' }] };
+      }
+      if (sql.includes('SELECT id, api_key FROM dev_apps WHERE id = $1')) {
+        return { rows: [{ id: 'app-1', api_key: 'ak_123' }] };
+      }
+      if (sql.includes('SELECT * FROM group_accounts')) {
+        return {
+          rows: [{
+            id: 'ga-1',
+            email: 'mfa@example.com',
+            name: 'MFA User',
+            password_hash: pwHash,
+            mfa_enabled: true,
+            is_blocked: false,
+          }],
+        };
+      }
+      if (sql.includes('SELECT id, email, name FROM group_accounts WHERE id = $1')) {
+        return { rows: [{ id: 'ga-1', email: 'mfa@example.com', name: 'MFA User' }] };
+      }
+      if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+        return { rows: [{ id: 'u-1', app_id: 'app-1', group_account_id: 'ga-1', email: 'mfa@example.com' }] };
+      }
+      if (sql.includes('FROM users u') && sql.includes('LEFT JOIN app_groups ag')) {
+        return { rows: [{ group_account_id: 'ga-1', account_mode: 'unified_account', group_mfa_enabled: true }] };
+      }
+      if (sql.includes('FROM group_account_mfa')) {
+        return { rows: [{ mfa_enabled: true, secret_encrypted: encrypted, backup_codes: [] }] };
+      }
+      return { rows: [] };
+    };
+
+    const loginRes = createMockRes();
+    await accountCenter.publicAccountCenterLogin(
+      { headers: {}, body: { slug: 'mspk-apps', email: 'mfa@example.com', password: 'SecretPass123!' } },
+      loginRes
+    );
+    assert.equal(loginRes.statusCode, 200);
+    assert.equal(loginRes.body.mfa_required, true);
+    assert.ok(loginRes.body.mfa_token);
+
+    const verifyRes = createMockRes();
+    await accountCenter.verifyAccountCenterMFA(
+      { headers: {}, body: { mfa_token: loginRes.body.mfa_token, code: generateTOTP(secret) } },
+      verifyRes
+    );
+    assert.equal(verifyRes.statusCode, 200);
+    assert.equal(verifyRes.body.success, true);
+    assert.ok(verifyRes.body.data.access_token);
+  });
+
+  it('setupGroupAccountMFA puts secret in otpauth_uri and confirmGroupAccountMFA accepts its TOTP', async () => {
+    const jwt = require('jsonwebtoken');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { generateTOTP } = require('../src/utils/totp');
+
+    let savedPending = null;
+    let savedBackupCodesJson = null;
+    const token = jwt.sign(
+      { userId: 'u-1', appId: 'app-1', email: 'mfa@example.com', groupAccountId: 'ga-1', sessionScope: 'account_center' },
+      process.env.JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('FROM users u') && sql.includes('da.group_id')) {
+        return { rows: [{ id: 'u-1', app_id: 'app-1', group_id: 'grp-1', group_account_id: 'ga-1', email: 'mfa@example.com', is_blocked: false }] };
+      }
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
+      }
+      if (sql.includes('INSERT INTO group_account_mfa')) {
+        savedPending = params[1];
+        return { rows: [] };
+      }
+      if (sql.includes('SELECT pending_secret FROM group_account_mfa')) {
+        return { rows: [{ pending_secret: savedPending }] };
+      }
+      if (sql.includes('UPDATE group_account_mfa') && sql.includes('backup_codes = $2::jsonb')) {
+        savedBackupCodesJson = params[1];
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    const setupRes = createMockRes();
+    await accountCenter.setupGroupAccountMFA({ headers: { authorization: `Bearer ${token}` } }, setupRes);
+    assert.equal(setupRes.statusCode, 200);
+    assert.ok(setupRes.body.data.otpauth_uri.includes(`secret=${setupRes.body.data.secret}`));
+
+    const confirmRes = createMockRes();
+    await accountCenter.confirmGroupAccountMFA(
+      {
+        headers: { authorization: `Bearer ${token}` },
+        body: { code: generateTOTP(setupRes.body.data.secret) },
+      },
+      confirmRes
+    );
+    assert.equal(confirmRes.statusCode, 200);
+    assert.equal(confirmRes.body.success, true);
+    assert.equal(confirmRes.body.data.backup_codes.length, 8);
+    assert.ok(savedBackupCodesJson, 'Expected non-null backup_codes JSON');
+    assert.equal(JSON.parse(savedBackupCodesJson).length, 8);
   });
 });

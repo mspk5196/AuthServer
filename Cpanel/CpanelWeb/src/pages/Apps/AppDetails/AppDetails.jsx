@@ -23,7 +23,9 @@ import {
   Eye,
   Info,
   Tag,
-  Pencil
+  Pencil,
+  KeyRound,
+  Copy
 } from 'lucide-react';
 
 export default function AppDetails() {
@@ -33,6 +35,9 @@ export default function AppDetails() {
 
   // Data State
   const [app, setApp] = useState(null);
+  const [rotatingKeys, setRotatingKeys] = useState(false);
+  const [rotatedCreds, setRotatedCreds] = useState(null);
+  const [copiedCredField, setCopiedCredField] = useState('');
   const [users, setUsers] = useState([]);
   const [selectedUserLogins, setSelectedUserLogins] = useState([]);
   const [selectedUserEmail, setSelectedUserEmail] = useState('');
@@ -514,6 +519,37 @@ export default function AppDetails() {
     }
   }
 
+  async function handleRotateKeys() {
+    if (
+      !window.confirm(
+        'Rotate API Key and API Secret for this app? Your existing credentials will stop working immediately.'
+      )
+    ) {
+      return;
+    }
+
+    setRotatingKeys(true);
+    setError('');
+    try {
+      const resp = await api.post(`/apps/regenerateApiKey/${appId}`, {}, token);
+      if (resp.success && resp.data) {
+        setRotatedCreds(resp.data);
+        setApp((prev) =>
+          prev?.app
+            ? { ...prev, app: { ...prev.app, api_key: resp.data.api_key } }
+            : prev
+        );
+      } else {
+        setError(resp.message || 'Failed to rotate API keys');
+      }
+    } catch (err) {
+      console.error('Rotate API keys error:', err);
+      setError('Failed to rotate API keys. Please try again.');
+    } finally {
+      setRotatingKeys(false);
+    }
+  }
+
   async function handleRequestDeleteApp() {
     if (
       !window.confirm(
@@ -571,6 +607,14 @@ export default function AppDetails() {
           >
             <SettingsIcon className="w-4 h-4" />
             <span>Settings</span>
+          </button>
+          <button
+            onClick={handleRotateKeys}
+            disabled={rotatingKeys}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 hover:bg-amber-100 text-amber-800 text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
+          >
+            <KeyRound className={`w-4 h-4 ${rotatingKeys ? 'animate-spin' : ''}`} />
+            <span>{rotatingKeys ? 'Rotating…' : 'Rotate Keys'}</span>
           </button>
           <button
             onClick={handleRequestDeleteApp}
@@ -1400,6 +1444,89 @@ export default function AppDetails() {
         onClose={() => setShowSetupGuide(false)}
         apiKey={app?.app?.api_key}
       />
+
+      {/* One-time Rotated API Credentials Modal */}
+      {rotatedCreds && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+              <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-amber-600" />
+                New API Credentials Generated
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRotatedCreds(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 font-medium">
+              {rotatedCreds.warning || 'Save your new API secret now. It will not be shown again and the old credentials are now invalid.'}
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">New API Key</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    readOnly
+                    value={rotatedCreds.api_key || ''}
+                    className="flex-1 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(rotatedCreds.api_key || '');
+                      setCopiedCredField('key');
+                      setTimeout(() => setCopiedCredField(''), 2000);
+                    }}
+                    className="px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedCredField === 'key' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">New API Secret (Save in .env)</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    readOnly
+                    value={rotatedCreds.api_secret || ''}
+                    className="flex-1 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(rotatedCreds.api_secret || '');
+                      setCopiedCredField('secret');
+                      setTimeout(() => setCopiedCredField(''), 2000);
+                    }}
+                    className="px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedCredField === 'secret' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setRotatedCreds(null)}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold"
+              >
+                I Have Saved My Credentials
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -606,7 +606,7 @@ const setupGroupAccountMFA = async (req, res) => {
       [user.group_account_id, encryptedPending]
     );
 
-    const issuer = groupMeta?.name || req.devApp.app_name || 'MSPK Auth';
+    const issuer = groupMeta?.name || req.devApp?.app_name || 'MSPK Auth';
     const otpauthUri = generateOtpAuthUri(secret, user.email, issuer);
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri);
 

@@ -35,6 +35,16 @@ router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
 // Public Account Center config & browser sign-in (resolved by slug or X-Forwarded-Host custom domain)
 router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
 router.post('/account-center/public/login', accountCenter.publicAccountCenterLogin);
+
+// Browser-safe Account Center routes (authenticated by end-user Bearer JWT, no API key/secret needed)
+router.get('/account-center/me/overview', accountCenter.getAccountCenterOverview);
+router.patch('/account-center/me/profile', accountCenter.updateAccountCenterProfile);
+router.post('/account-center/me/logout-all', accountCenter.logoutAllApps);
+router.delete('/account-center/me/apps/:targetAppId', accountCenter.unlinkAppFromAccountCenter);
+router.post('/account-center/me/security/change-password', accountCenter.changeAccountCenterPassword);
+router.post('/account-center/me/security/mfa/setup', accountCenter.setupGroupAccountMFA);
+router.post('/account-center/me/security/mfa/confirm', accountCenter.confirmGroupAccountMFA);
+router.post('/account-center/me/security/mfa/disable', accountCenter.disableGroupAccountMFA);
 // Internal TLS domain allowlist for Caddy On-Demand TLS / edge proxy
 router.get('/internal/tls/allow-domain', accountCenter.allowTlsDomain);
 

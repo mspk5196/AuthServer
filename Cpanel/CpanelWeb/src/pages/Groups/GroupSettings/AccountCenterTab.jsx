@@ -48,6 +48,7 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
 
   const [saving, setSaving] = useState(false);
   const [domainBusy, setDomainBusy] = useState(false);
+  const [previewTab, setPreviewTab] = useState('profile');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -189,8 +190,8 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
           </p>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="lg:col-span-2 space-y-4">
+        <div className="space-y-6">
+          <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">URL Slug</label>
@@ -313,39 +314,234 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
             </div>
           </div>
 
-          {/* Live Mini Preview */}
-          <div
-            className="rounded-xl border border-slate-200 p-4 flex flex-col gap-3"
-            style={{ background: branding.background_color, color: branding.text_color }}
-          >
-            <div className="text-[11px] font-bold uppercase tracking-wide text-slate-400">Live Preview</div>
-            <div
-              className="p-3 border border-slate-200 flex items-center justify-between"
-              style={{ background: branding.surface_color, borderRadius: branding.border_radius }}
-            >
-              <span className="font-bold text-xs">{branding.display_name || group?.name || 'Group Name'}</span>
-              <span
-                className="text-[10px] font-bold px-2 py-0.5 rounded-full text-white"
-                style={{ background: branding.accent_color }}
-              >
-                Account Center
+          {/* Interactive Live Browser Preview */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                Live Portal Preview ({branding.layout_preset})
               </span>
+              <span className="text-[11px] text-slate-400">Click tabs below to preview sections</span>
             </div>
-            <div
-              className="p-4 border border-slate-200 space-y-2"
-              style={{ background: branding.surface_color, borderRadius: branding.border_radius }}
-            >
-              <div className="font-bold text-xs">Personal Info</div>
-              {branding.welcome_banner && (
-                <div className="text-[11px] p-2 rounded bg-slate-100 text-slate-700">{branding.welcome_banner}</div>
-              )}
-              <button
-                type="button"
-                className="px-3 py-1.5 text-[11px] font-semibold text-white"
-                style={{ background: branding.primary_color, borderRadius: branding.border_radius }}
+
+            <div className="rounded-xl border border-slate-300 overflow-hidden shadow-xs">
+              {/* Mini browser chrome */}
+              <div className="bg-slate-100 border-b border-slate-200 px-3 py-2 flex items-center gap-2">
+                <div className="flex gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-400" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+                </div>
+                <div className="flex-1 bg-white border border-slate-200 rounded-md px-2.5 py-1 text-[11px] font-mono text-slate-500 truncate">
+                  {previewUrl}
+                </div>
+              </div>
+
+              {/* Portal viewport */}
+              <div
+                className="min-h-[280px] flex flex-col justify-between"
+                style={{
+                  background: branding.background_color,
+                  color: branding.text_color,
+                  fontFamily:
+                    branding.font_family === 'System'
+                      ? 'system-ui, sans-serif'
+                      : `"${branding.font_family}", system-ui, sans-serif`,
+                }}
               >
-                Save Changes
-              </button>
+                {/* Portal header */}
+                <div
+                  className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2"
+                  style={{ background: branding.surface_color }}
+                >
+                  <div className="flex items-center gap-2">
+                    {branding.logo_url ? (
+                      <img
+                        src={branding.logo_url}
+                        alt="Logo"
+                        className="h-6 w-6 rounded object-cover border border-slate-200"
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none';
+                        }}
+                      />
+                    ) : null}
+                    <span className="font-bold text-xs">{branding.display_name || group?.name || 'Group Name'}</span>
+                    <span
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-full text-white"
+                      style={{ background: branding.accent_color }}
+                    >
+                      Account Center
+                    </span>
+                  </div>
+                  <span className="text-[11px] opacity-60">alex@example.com</span>
+                </div>
+
+                {/* Layout body */}
+                <div className="p-4 flex-1">
+                  {(() => {
+                    const previewNav = [
+                      { id: 'profile', label: 'Personal Info', show: branding.sections.profile_edit !== false },
+                      { id: 'apps', label: 'Connected Apps', show: branding.sections.connected_apps !== false },
+                      {
+                        id: 'security',
+                        label: 'Password & Security',
+                        show: branding.sections.mfa !== false || branding.sections.active_sessions !== false,
+                      },
+                    ].filter((item) => item.show);
+                    const activePreview = previewNav.some((n) => n.id === previewTab)
+                      ? previewTab
+                      : previewNav[0]?.id || 'profile';
+
+                    const navNode = (
+                      <div
+                        className={`p-3 border border-slate-200 ${
+                          branding.layout_preset === 'centered-card' ? 'flex flex-wrap gap-1.5' : 'space-y-1'
+                        }`}
+                        style={{ background: branding.surface_color, borderRadius: branding.border_radius }}
+                      >
+                        {branding.layout_preset === 'split-panel' && (
+                          <div className="pb-2 mb-2 border-b border-slate-200">
+                            <div className="font-bold text-xs">Alex Morgan</div>
+                            <div className="text-[10px] opacity-60">Unified Group Account</div>
+                          </div>
+                        )}
+                        {previewNav.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setPreviewTab(item.id)}
+                            className={`text-left px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                              branding.layout_preset === 'centered-card' ? '' : 'w-full'
+                            }`}
+                            style={{
+                              borderRadius: branding.border_radius,
+                              background: activePreview === item.id ? branding.primary_color : 'transparent',
+                              color: activePreview === item.id ? '#ffffff' : branding.text_color,
+                            }}
+                          >
+                            {item.label}
+                          </button>
+                        ))}
+                      </div>
+                    );
+
+                    const contentNode = (
+                      <div
+                        className="p-4 border border-slate-200 space-y-3"
+                        style={{ background: branding.surface_color, borderRadius: branding.border_radius }}
+                      >
+                        {branding.welcome_banner && (
+                          <div
+                            className="text-[11px] px-3 py-2 border"
+                            style={{
+                              borderRadius: branding.border_radius,
+                              borderColor: branding.primary_color,
+                              background: `${branding.primary_color}14`,
+                            }}
+                          >
+                            {branding.welcome_banner}
+                          </div>
+                        )}
+
+                        {activePreview === 'profile' && (
+                          <div className="space-y-2.5">
+                            <div className="font-bold text-xs">Personal Info</div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div className="px-2.5 py-1.5 text-[11px] border border-slate-200 rounded opacity-75">
+                                Alex Morgan
+                              </div>
+                              {branding.sections.username !== false && (
+                                <div className="px-2.5 py-1.5 text-[11px] border border-slate-200 rounded opacity-75">
+                                  @alexmorgan
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              className="px-3 py-1.5 text-[11px] font-semibold text-white"
+                              style={{ background: branding.primary_color, borderRadius: branding.border_radius }}
+                            >
+                              Save Changes
+                            </button>
+                          </div>
+                        )}
+
+                        {activePreview === 'apps' && (
+                          <div className="space-y-2">
+                            <div className="font-bold text-xs">Connected Applications</div>
+                            {['App One', 'App Two'].map((appName) => (
+                              <div
+                                key={appName}
+                                className="flex items-center justify-between px-3 py-2 border border-slate-200 rounded text-[11px]"
+                              >
+                                <span className="font-semibold">{appName}</span>
+                                {branding.sections.unlink_app !== false && (
+                                  <span className="px-2 py-0.5 border border-slate-300 rounded text-[10px]">
+                                    Unlink
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {activePreview === 'security' && (
+                          <div className="space-y-2.5">
+                            <div className="font-bold text-xs">Password & Security</div>
+                            {branding.sections.mfa !== false && (
+                              <div className="flex items-center justify-between text-[11px] p-2 border border-slate-200 rounded">
+                                <span>Group-Wide 2FA</span>
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                  Enabled
+                                </span>
+                              </div>
+                            )}
+                            {branding.sections.active_sessions !== false && (
+                              <button
+                                type="button"
+                                className="px-3 py-1.5 text-[11px] font-semibold bg-rose-600 text-white"
+                                style={{ borderRadius: branding.border_radius }}
+                              >
+                                Log Out of All Apps
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+
+                    if (branding.layout_preset === 'centered-card') {
+                      return (
+                        <div className="max-w-lg mx-auto space-y-3">
+                          {navNode}
+                          {contentNode}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        className={`grid gap-3 ${
+                          branding.layout_preset === 'split-panel'
+                            ? 'grid-cols-1 md:grid-cols-[200px_1fr]'
+                            : 'grid-cols-1 md:grid-cols-[170px_1fr]'
+                        }`}
+                      >
+                        {navNode}
+                        {contentNode}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Portal footer */}
+                <div
+                  className="px-4 py-2 border-t border-slate-200 text-center text-[10px] opacity-70"
+                  style={{ background: branding.surface_color }}
+                >
+                  {branding.footer_text || 'Secured by MSPK™ Auth Platform'}
+                  {branding.support_email ? ` • ${branding.support_email}` : ''}
+                </div>
+              </div>
             </div>
           </div>
         </div>

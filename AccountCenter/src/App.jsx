@@ -100,9 +100,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!accessToken || !apiKey) return;
+    if (!accessToken) return;
     loadOverview();
-  }, [accessToken, apiKey]);
+  }, [accessToken]);
 
   const applyBranding = (branding = {}, fallbackName = 'Account Center') => {
     const root = document.documentElement;
@@ -131,7 +131,7 @@ export default function App() {
   const loadOverview = async () => {
     setError('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/overview`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
         headers: authHeaders(),
       });
       const data = await res.json();
@@ -183,7 +183,7 @@ export default function App() {
     setNotice('');
     try {
       const res = await fetch(
-        `${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/security/change-password`,
+        `${API_BASE}/api/v1/account-center/me/security/change-password`,
         {
           method: 'POST',
           headers: authHeaders(),
@@ -208,7 +208,7 @@ export default function App() {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/profile`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/profile`, {
         method: 'PATCH',
         headers: authHeaders(),
         body: JSON.stringify({ name: nameInput, username: usernameInput }),
@@ -230,7 +230,7 @@ export default function App() {
     setNotice('');
     try {
       const res = await fetch(
-        `${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/apps/${encodeURIComponent(targetAppId)}`,
+        `${API_BASE}/api/v1/account-center/me/apps/${encodeURIComponent(targetAppId)}`,
         { method: 'DELETE', headers: authHeaders() }
       );
       const data = await res.json();
@@ -247,7 +247,7 @@ export default function App() {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/logout-all`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/logout-all`, {
         method: 'POST',
         headers: authHeaders(),
       });
@@ -267,7 +267,7 @@ export default function App() {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/security/mfa/setup`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/security/mfa/setup`, {
         method: 'POST',
         headers: authHeaders(),
       });
@@ -284,7 +284,7 @@ export default function App() {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/security/mfa/confirm`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/security/mfa/confirm`, {
         method: 'POST',
         headers: authHeaders(),
         body: JSON.stringify({ code: mfaCode }),
@@ -306,7 +306,7 @@ export default function App() {
     setError('');
     setNotice('');
     try {
-      const res = await fetch(`${API_BASE}/api/v1/${encodeURIComponent(apiKey)}/account-center/security/mfa/disable`, {
+      const res = await fetch(`${API_BASE}/api/v1/account-center/me/security/mfa/disable`, {
         method: 'POST',
         headers: authHeaders(),
       });

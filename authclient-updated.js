@@ -337,6 +337,105 @@ export class AuthClient {
     if (!resp.ok || json?.success === false) throw toError(resp, json, 'Get user data failed');
     return json;
   }
+
+  // ---------- Meta-style Group Account Manager / Account Center APIs ----------
+
+  async createSsoTicket(targetAppId) {
+    if (!targetAppId) throw new AuthError('targetAppId is required', 400, 'MISSING_TARGET_APP_ID', null);
+    const resp = await this.fetch(this._buildUrl('auth/sso/ticket'), {
+      method: 'POST',
+      headers: this._headers(),
+      body: JSON.stringify({ target_app_id: targetAppId })
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Create SSO ticket failed');
+    return json;
+  }
+
+  async redeemSsoTicket(ticket) {
+    if (!ticket) throw new AuthError('ticket is required', 400, 'MISSING_SSO_TICKET', null);
+    const resp = await this.fetch(this._buildUrl('auth/sso/redeem'), {
+      method: 'POST',
+      headers: this._headers(),
+      body: JSON.stringify({ ticket })
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Redeem SSO ticket failed');
+    return json;
+  }
+
+  async logoutAllApps() {
+    const resp = await this.fetch(this._buildUrl('auth/logout-all'), {
+      method: 'POST',
+      headers: this._headers()
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Logout all apps failed');
+    return json;
+  }
+
+  async getAccountCenterOverview() {
+    const resp = await this.fetch(this._buildUrl('account-center/overview'), {
+      method: 'GET',
+      headers: this._headers()
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Get Account Center overview failed');
+    return json;
+  }
+
+  async updateAccountCenterProfile(updates = {}) {
+    const resp = await this.fetch(this._buildUrl('account-center/profile'), {
+      method: 'PATCH',
+      headers: this._headers(),
+      body: JSON.stringify(updates)
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Update Account Center profile failed');
+    return json;
+  }
+
+  async unlinkAccountCenterApp(targetAppId) {
+    if (!targetAppId) throw new AuthError('targetAppId is required', 400, 'MISSING_TARGET_APP_ID', null);
+    const resp = await this.fetch(this._buildUrl(`account-center/apps/${encodeURIComponent(targetAppId)}`), {
+      method: 'DELETE',
+      headers: this._headers()
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Unlink app failed');
+    return json;
+  }
+
+  async setupGroupAccountMFA() {
+    const resp = await this.fetch(this._buildUrl('account-center/security/mfa/setup'), {
+      method: 'POST',
+      headers: this._headers()
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Setup group MFA failed');
+    return json;
+  }
+
+  async confirmGroupAccountMFA(code) {
+    const resp = await this.fetch(this._buildUrl('account-center/security/mfa/confirm'), {
+      method: 'POST',
+      headers: this._headers(),
+      body: JSON.stringify({ code })
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Confirm group MFA failed');
+    return json;
+  }
+
+  async disableGroupAccountMFA() {
+    const resp = await this.fetch(this._buildUrl('account-center/security/mfa/disable'), {
+      method: 'POST',
+      headers: this._headers()
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Disable group MFA failed');
+    return json;
+  }
 }
 
 // ---------- helpers ----------
@@ -449,6 +548,35 @@ const authclient = {
   },
   getUserData(userId) {
     return ensureClient().getUserData(userId);
+  },
+
+  // Account Center & Cross-App SSO helpers
+  createSsoTicket(targetAppId) {
+    return ensureClient().createSsoTicket(targetAppId);
+  },
+  redeemSsoTicket(ticket) {
+    return ensureClient().redeemSsoTicket(ticket);
+  },
+  logoutAllApps() {
+    return ensureClient().logoutAllApps();
+  },
+  getAccountCenterOverview() {
+    return ensureClient().getAccountCenterOverview();
+  },
+  updateAccountCenterProfile(updates) {
+    return ensureClient().updateAccountCenterProfile(updates);
+  },
+  unlinkAccountCenterApp(targetAppId) {
+    return ensureClient().unlinkAccountCenterApp(targetAppId);
+  },
+  setupGroupAccountMFA() {
+    return ensureClient().setupGroupAccountMFA();
+  },
+  confirmGroupAccountMFA(code) {
+    return ensureClient().confirmGroupAccountMFA(code);
+  },
+  disableGroupAccountMFA() {
+    return ensureClient().disableGroupAccountMFA();
   },
 };
 

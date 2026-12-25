@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { api } from '../../../services/api';
 import { tokenService } from '../../../services/tokenService';
+import AccountCenterTab from './AccountCenterTab';
 import { 
   FolderKanban, 
   ArrowLeft, 
@@ -786,6 +787,7 @@ export default function GroupSettings() {
     { id: 'fields', label: 'Extra Fields', icon: Layers },
     { id: 'mfa', label: 'MFA Security', icon: ShieldCheck },
     { id: 'data-mgmt', label: 'Data Management', icon: RefreshCw },
+    { id: 'account-center', label: 'Account Center', icon: ShieldCheck },
     { id: 'users', label: 'Users', icon: Users },
     { id: 'bulk-ops', label: 'Bulk Operations', icon: Zap },
   ];
@@ -1316,6 +1318,15 @@ export default function GroupSettings() {
         )}
 
         {/* 4. DATA MANAGEMENT TAB */}
+        {activeTab === 'account-center' && (
+          <AccountCenterTab
+            groupId={groupId}
+            group={group}
+            token={token}
+            onRefresh={fetchGroupSettings}
+          />
+        )}
+
         {activeTab === 'data-mgmt' && (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-6 space-y-6">
             <div>

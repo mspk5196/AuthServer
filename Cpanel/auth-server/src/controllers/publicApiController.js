@@ -7,6 +7,13 @@ const { generateSecret, generateTOTP, verifyTOTP, generateOtpAuthUri, generateBa
 const { isUserMFAEnabled, verifyUserMFA } = require('../utils/mfaHelper');
 
 const { mfaEncryptAES, mfaDecryptAES } = require('../utils/decryptAES');
+const {
+  getGroupMeta,
+  isUnifiedGroup,
+  findOrCreateGroupAccount,
+  ensureAppMembership,
+  mirrorGroupAccountToUsers,
+} = require('../utils/groupAccountHelper');
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const {
   buildWelcomeVerificationEmail,
@@ -37,7 +44,8 @@ async function syncGroupUserFields({ groupId, userId, previousEmail, updates }) 
             COALESCE(use_common_username, false) AS use_common_username,
             COALESCE(use_common_name, false) AS use_common_name,
             COALESCE(use_common_password, false) AS use_common_password,
-            COALESCE(use_common_extra_fields_data, false) AS use_common_extra_fields_data
+            COALESCE(use_common_extra_fields_data, false) AS use_common_extra_fields_data,
+            COALESCE(to_jsonb(app_groups)->>'account_mode', 'per_app') AS account_mode
      FROM app_groups
      WHERE id = $1`,
     [groupId]
@@ -45,6 +53,61 @@ async function syncGroupUserFields({ groupId, userId, previousEmail, updates }) 
 
   if (groupRes.rows.length === 0) return;
   const group = groupRes.rows[0];
+
+  // Unified Account Mode (Meta-style): update canonical group_accounts and mirror to linked users
+  if (group.account_mode === 'unified_account' && userId) {
+    try {
+      const gaLink = await pool.query(
+        'SELECT to_jsonb(u)->>\'group_account_id\' AS group_account_id FROM users u WHERE u.id = $1',
+        [userId]
+      );
+      const groupAccountId = gaLink.rows[0]?.group_account_id;
+      if (groupAccountId) {
+        const gaUpdates = {};
+        const gaClauses = [];
+        const gaParams = [];
+        let gaIdx = 1;
+        if (updates.email !== undefined) {
+          gaUpdates.email = String(updates.email).trim().toLowerCase();
+          gaUpdates.email_verified = true;
+          gaClauses.push(`email = $${gaIdx++}`);
+          gaParams.push(gaUpdates.email);
+          gaClauses.push(`email_verified = true`);
+        }
+        if (updates.username !== undefined) {
+          gaUpdates.username = updates.username;
+          gaClauses.push(`username = $${gaIdx++}`);
+          gaParams.push(updates.username);
+        }
+        if (updates.name !== undefined) {
+          gaUpdates.name = updates.name;
+          gaClauses.push(`name = $${gaIdx++}`);
+          gaParams.push(updates.name);
+        }
+        if (updates.password_hash !== undefined) {
+          gaUpdates.password_hash = updates.password_hash;
+          gaClauses.push(`password_hash = $${gaIdx++}`);
+          gaParams.push(updates.password_hash);
+        }
+        if (updates.extra !== undefined && group.use_common_extra_fields_data) {
+          gaUpdates.extra = updates.extra;
+          gaClauses.push(`extra = COALESCE(extra, '{}'::jsonb) || $${gaIdx++}::jsonb`);
+          gaParams.push(JSON.stringify(updates.extra));
+        }
+        if (gaClauses.length > 0) {
+          gaParams.push(groupAccountId);
+          await pool.query(
+            `UPDATE group_accounts SET ${gaClauses.join(', ')}, updated_at = NOW() WHERE id = $${gaIdx}`,
+            gaParams
+          );
+          await mirrorGroupAccountToUsers(pool, groupAccountId, gaUpdates);
+        }
+        return;
+      }
+    } catch (_) {
+      // Fall through to legacy sync if migration 06 has not been applied
+    }
+  }
 
   const setClauses = [];
   const params = [];
@@ -698,22 +761,69 @@ const registerUser = async (req, res) => {
       }
     }
 
+    // Check if app belongs to a unified group (Meta-style Account Manager)
+    const groupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    const unified = isUnifiedGroup(groupMeta);
+
     const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const normalizedUsername =
       typeof username === 'string' && username.trim() ? username.trim().toLowerCase() : null;
     const normalizedName = typeof name === 'string' && name.trim() ? name.trim() : null;
 
-    // Create user (store extra JSONB)
-    const result = await pool.query(`
-      INSERT INTO users (
-        app_id, email, password_hash, name, username, extra,
-        email_verified, google_linked, is_blocked,
-        created_at, updated_at
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6::jsonb, false, false, false, NOW(), NOW()
-      )
-      RETURNING id, email, name, username, email_verified, created_at, extra
-    `, [app.id, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)]);
+    if (unified) {
+      const existingGa = await pool.query(
+        'SELECT id FROM group_accounts WHERE group_id = $1 AND LOWER(email) = $2 LIMIT 1',
+        [app.group_id, normalizedEmail]
+      );
+      if (existingGa.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'Email exists in group',
+          account_exists_in_group: true,
+          group_name: groupMeta.name,
+          message: `You already have a "${groupMeta.name}" account. Sign in with your existing credentials to continue.`
+        });
+      }
+    }
+
+    // Create canonical group_account if unified
+    let groupAccountId = null;
+    if (unified) {
+      const { account } = await findOrCreateGroupAccount(pool, {
+        groupId: app.group_id,
+        email: normalizedEmail,
+        emailVerified: false,
+        username: normalizedUsername,
+        name: normalizedName,
+        passwordHash: hashedPassword,
+        googleLinked: false,
+        extra: allowedExtra,
+      });
+      groupAccountId = account.id;
+    }
+
+    // Create user (store extra JSONB, link group_account_id if unified)
+    const result = groupAccountId
+      ? await pool.query(`
+          INSERT INTO users (
+            app_id, group_account_id, email, password_hash, name, username, extra,
+            email_verified, google_linked, is_blocked,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7::jsonb, false, false, false, NOW(), NOW()
+          )
+          RETURNING id, group_account_id, email, name, username, email_verified, created_at, extra
+        `, [app.id, groupAccountId, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)])
+      : await pool.query(`
+          INSERT INTO users (
+            app_id, email, password_hash, name, username, extra,
+            email_verified, google_linked, is_blocked,
+            created_at, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6::jsonb, false, false, false, NOW(), NOW()
+          )
+          RETURNING id, email, name, username, email_verified, created_at, extra
+        `, [app.id, normalizedEmail, hashedPassword, normalizedName, normalizedUsername, JSON.stringify(allowedExtra)]);
 
     const user = result.rows[0];
 
@@ -813,15 +923,18 @@ const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
 
   const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
+  const tokenPayload = { userId: user.id, appId: app.id, email: user.email };
+  if (user.group_account_id) tokenPayload.groupAccountId = user.group_account_id;
+
   const accessToken = jwt.sign(
-    { userId: user.id, appId: app.id, email: user.email },
+    tokenPayload,
     process.env.JWT_SECRET,
     { expiresIn: ttl }
   );
 
   const refreshTtlSec = 30 * 24 * 60 * 60;
   const refreshToken = jwt.sign(
-    { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+    { ...tokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
     process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
     { expiresIn: refreshTtlSec }
   );
@@ -849,6 +962,7 @@ const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
     token_type: 'Bearer',
     user: {
       id: user.id,
+      group_account_id: user.group_account_id || null,
       email: user.email,
       name: user.name,
       username: user.username,
@@ -886,13 +1000,63 @@ const loginUser = async (req, res) => {
       });
     }
 
-    // Find user
+    // Unified Group Account (Meta-style) login path
+    const loginGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    let user;
+    if (isUnifiedGroup(loginGroupMeta)) {
+      const identifier = email.trim().toLowerCase();
+      const gaRes = await pool.query(
+        `SELECT * FROM group_accounts
+         WHERE group_id = $1 AND (LOWER(email) = $2 OR LOWER(username) = $2)
+         LIMIT 1`,
+        [app.group_id, identifier]
+      );
+      if (gaRes.rows.length > 0) {
+        const ga = gaRes.rows[0];
+        if (ga.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        if (ga.email_verified === false) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account not verified',
+            message: 'Your account has not been verified. Please check your email for the verification link.'
+          });
+        }
+        if (ga.password_hash === null && ga.google_linked === true) {
+          return res.status(403).json({
+            success: false,
+            error: 'You have signed up through Google OAuth. Please use Google Sign-In to log in.',
+            message: 'You have signed up through Google OAuth. Please use Google Sign-In to log in.'
+          });
+        }
+        const ok = await bcrypt.compare(password, ga.password_hash || '');
+        if (!ok) {
+          return res.status(401).json({
+            success: false,
+            error: 'Invalid credentials',
+            message: 'Email or password is incorrect'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: ga,
+        });
+      }
+    }
+
+    // Standard per-app lookup (or fallback if group_accounts had no matching row yet)
+    if (!user) {
     const result = await pool.query(
       'SELECT * FROM users WHERE app_id = $1 AND (email = $2 OR username = $2)',
       [app.id, email.toLowerCase()]
     );
 
-    let user;
     if (result.rows.length === 0) {
       // If app is part of a group, attempt group-wide fallback: find a user
       // in any app within the same group and verify the password there.
@@ -950,6 +1114,39 @@ const loginUser = async (req, res) => {
       }
     } else {
       user = result.rows[0];
+    }
+    }
+
+    // Link/provision canonical group_account if unified group mode is enabled
+    const gMetaForUser = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (isUnifiedGroup(gMetaForUser) && user && !user.group_account_id) {
+      try {
+        const { account } = await findOrCreateGroupAccount(pool, {
+          groupId: app.group_id,
+          email: user.email,
+          emailVerified: true,
+          username: user.username || null,
+          name: user.name || googleUser.name || null,
+          passwordHash: user.password_hash || null,
+          googleLinked: true,
+          googleId: googleUser.sub,
+          extra: user.extra || {},
+        });
+        if (account.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: account,
+        });
+      } catch (err) {
+        console.warn('Unified Google group account link warning:', err.message);
+      }
     }
 
     // Check if user is blocked
@@ -1038,8 +1235,11 @@ const loginUser = async (req, res) => {
     const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
     // Generate access token
+    const loginTokenPayload = { userId: user.id, appId: app.id, email: user.email };
+    if (user.group_account_id) loginTokenPayload.groupAccountId = user.group_account_id;
+
     const accessToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email },
+      loginTokenPayload,
       process.env.JWT_SECRET,
       { expiresIn: ttl }
     );
@@ -1047,7 +1247,7 @@ const loginUser = async (req, res) => {
     // Generate refresh token (30 days)
     const refreshTtlSec = 30 * 24 * 60 * 60;
     const refreshToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      { ...loginTokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
       process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
       { expiresIn: refreshTtlSec }
     );
@@ -2613,11 +2813,16 @@ const googleAuth = async (req, res) => {
 
       googleUser = await response.json();
 
-      // Collect all authorized Google Client IDs for this app (Web, Android, iOS, etc.)
+      // Collect all authorized Google Client IDs for this app (Web, Android, iOS, plus shared group OAuth)
       const allowedClientIds = new Set();
       if (app.google_client_id) allowedClientIds.add(String(app.google_client_id).trim());
       if (app.google_android_client_id) allowedClientIds.add(String(app.google_android_client_id).trim());
       if (app.google_ios_client_id) allowedClientIds.add(String(app.google_ios_client_id).trim());
+
+      const googleGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+      if (googleGroupMeta && googleGroupMeta.use_common_google_oauth && googleGroupMeta.common_google_client_id) {
+        allowedClientIds.add(String(googleGroupMeta.common_google_client_id).trim());
+      }
 
       let extraCids = app.google_client_ids;
       if (typeof extraCids === 'string') {
@@ -2747,6 +2952,38 @@ const googleAuth = async (req, res) => {
       user = userResult.rows[0];
     }
 
+    // Link/provision canonical group_account if unified group mode is enabled
+    const gMetaForUser = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (isUnifiedGroup(gMetaForUser) && user && !user.group_account_id) {
+      try {
+        const { account } = await findOrCreateGroupAccount(pool, {
+          groupId: app.group_id,
+          email: user.email,
+          emailVerified: true,
+          username: user.username || null,
+          name: user.name || googleUser.name || null,
+          passwordHash: user.password_hash || null,
+          googleLinked: true,
+          googleId: googleUser.sub,
+          extra: user.extra || {},
+        });
+        if (account.is_blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Account blocked',
+            message: 'Your group account has been blocked. Please contact support.'
+          });
+        }
+        user = await ensureAppMembership(pool, {
+          appId: app.id,
+          groupId: app.group_id,
+          groupAccount: account,
+        });
+      } catch (err) {
+        console.warn('Unified Google group account link warning:', err.message);
+      }
+    }
+
     // Check if user is blocked
     if (user.is_blocked) {
       return res.status(403).json({
@@ -2806,8 +3043,11 @@ const googleAuth = async (req, res) => {
     const ttl = app.access_token_expires_seconds ? parseInt(app.access_token_expires_seconds, 10) : (process.env.ACCESS_TOKEN_EXPIRES_SECONDS ? parseInt(process.env.ACCESS_TOKEN_EXPIRES_SECONDS, 10) : 604800);
 
     // Generate access token
+    const loginTokenPayload = { userId: user.id, appId: app.id, email: user.email };
+    if (user.group_account_id) loginTokenPayload.groupAccountId = user.group_account_id;
+
     const accessToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email },
+      loginTokenPayload,
       process.env.JWT_SECRET,
       { expiresIn: ttl }
     );
@@ -2815,7 +3055,7 @@ const googleAuth = async (req, res) => {
     // Generate refresh token (30 days)
     const refreshTtlSec = 30 * 24 * 60 * 60;
     const refreshToken = jwt.sign(
-      { userId: user.id, appId: app.id, email: user.email, tokenType: 'refresh', jti: crypto.randomUUID() },
+      { ...loginTokenPayload, tokenType: 'refresh', jti: crypto.randomUUID() },
       process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET,
       { expiresIn: refreshTtlSec }
     );

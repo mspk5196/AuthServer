@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const router = express.Router();
 const publicApis = require('../controllers/publicApiController');
+const accountCenter = require('../controllers/accountCenterController');
 
 // Language-agnostic OpenAPI 3.1 specification (public, no API key required)
 router.get('/openapi.yaml', (_req, res) => {
@@ -30,6 +31,11 @@ router.post('/auth/verify-email-set-password-google-user', publicApis.verifyEmai
 // Public change-password verification page (email -> token -> form)
 router.get('/auth/verify-change-password', publicApis.verifyChangePassword);
 router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
+
+// Public Account Center config (resolved by slug or X-Forwarded-Host custom domain)
+router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
+// Internal TLS domain allowlist for Caddy On-Demand TLS / edge proxy
+router.get('/internal/tls/allow-domain', accountCenter.allowTlsDomain);
 
 // Developer data endpoints (require X-Developer-Id header)
 router.get('/developer/groups', publicApis.verifyDeveloperCredentials, publicApis.getDeveloperGroups);
@@ -74,6 +80,20 @@ router.patch('/:apiKey/users/:userId', publicApis.updateAppUserByApiKey);
 
 // Developer-initiated mail sending
 router.post('/:apiKey/mail/send', publicApis.sendAppMail);
+
+// Cross-app SSO ("Continue as...") & Global Session Control
+router.post('/:apiKey/auth/sso/ticket', accountCenter.createSsoTicket);
+router.post('/:apiKey/auth/sso/redeem', accountCenter.redeemSsoTicket);
+router.post('/:apiKey/auth/logout-all', accountCenter.logoutAllApps);
+
+// End-User Account Center APIs (headless SDKs + hosted Account Center container)
+router.get('/:apiKey/account-center/overview', accountCenter.getAccountCenterOverview);
+router.patch('/:apiKey/account-center/profile', accountCenter.updateAccountCenterProfile);
+router.post('/:apiKey/account-center/logout-all', accountCenter.logoutAllApps);
+router.delete('/:apiKey/account-center/apps/:targetAppId', accountCenter.unlinkAppFromAccountCenter);
+router.post('/:apiKey/account-center/security/mfa/setup', accountCenter.setupGroupAccountMFA);
+router.post('/:apiKey/account-center/security/mfa/confirm', accountCenter.confirmGroupAccountMFA);
+router.post('/:apiKey/account-center/security/mfa/disable', accountCenter.disableGroupAccountMFA);
 
 
 module.exports = router;

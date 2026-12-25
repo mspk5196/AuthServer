@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.6.7"
+$env:VERSION = "v1.6.8"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Updated the unified password email so it clearly explains that the password applies across the entire group and lists all affected apps"
+git commit -m "Implemented group apps with unified account center"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development
@@ -14,3 +14,4 @@ git checkout test
 git merge development
 git tag $env:VERSION
 git push origin test $env:VERSION
+git checkout development

@@ -109,6 +109,7 @@ pipeline {
           docker pull mspkapps/cpanel-frontend:${IMAGE_TAG}
           docker pull mspkapps/dev-backend:${IMAGE_TAG}
           docker pull mspkapps/dev-frontend:${IMAGE_TAG}
+          docker pull mspkapps/account-center-frontend:${IMAGE_TAG}
 
           cd ${RUNTIME_ROOT}
 

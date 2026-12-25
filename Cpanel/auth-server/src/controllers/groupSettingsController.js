@@ -1,7 +1,13 @@
 const crypto = require('crypto');
+const dns = require('dns').promises;
 const pool = require('../config/db');
 const { sendAppUserEmail } = require('../utils/emailServiceClient');
 const { buildCommonPasswordEmail } = require('../templates/emailTemplates');
+const {
+  sanitizeBrandingConfig,
+  normalizeDomain,
+  generateGroupSlug,
+} = require('../utils/groupAccountHelper');
 
 const COMMON_FIELD_COLUMNS = {
   email: 'use_common_email',
@@ -1379,6 +1385,452 @@ const disableCommonMode = async (req, res) => {
   }
 };
 
+/**
+ * Migrate an existing group's users into canonical group_accounts (Meta-style Account Manager).
+ * POST /group-settings/:groupId/migrate-unified-accounts
+ */
+const migrateGroupToUnifiedAccounts = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+
+    const groupCheck = await pool.query(
+      'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    const group = groupCheck.rows[0];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // Ensure group_slug exists
+      const slugBase = generateGroupSlug(group.name);
+      await client.query(
+        `UPDATE app_groups
+         SET group_slug = COALESCE(group_slug, $1)
+         WHERE id = $2`,
+        [slugBase, groupId]
+      );
+
+      // Load all users in this group ordered so verified/passworded rows win
+      const usersRes = await client.query(
+        `SELECT u.*
+         FROM users u
+         JOIN dev_apps da ON u.app_id = da.id
+         WHERE da.group_id = $1 AND u.email IS NOT NULL AND u.email <> ''
+         ORDER BY u.email_verified DESC, (u.password_hash IS NOT NULL) DESC, u.created_at ASC`,
+        [groupId]
+      );
+
+      let createdAccounts = 0;
+      let linkedUsers = 0;
+      const seenEmails = new Map();
+
+      for (const u of usersRes.rows) {
+        const emailKey = String(u.email).trim().toLowerCase();
+        let groupAccountId = seenEmails.get(emailKey);
+
+        if (!groupAccountId) {
+          const existingGa = await client.query(
+            'SELECT id FROM group_accounts WHERE group_id = $1 AND LOWER(email) = $2 LIMIT 1',
+            [groupId, emailKey]
+          );
+          if (existingGa.rows.length > 0) {
+            groupAccountId = existingGa.rows[0].id;
+          } else {
+            const ins = await client.query(
+              `INSERT INTO group_accounts (
+                 group_id, email, email_verified, username, name, password_hash,
+                 google_linked, google_id, mfa_enabled, is_blocked, extra, created_at, updated_at
+               ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW(), NOW())
+               ON CONFLICT DO NOTHING
+               RETURNING id`,
+              [
+                groupId,
+                emailKey,
+                Boolean(u.email_verified),
+                u.username ? String(u.username).trim().toLowerCase() : null,
+                u.name || null,
+                u.password_hash || null,
+                Boolean(u.google_linked),
+                u.google_id || null,
+                Boolean(u.mfa_enabled),
+                Boolean(u.is_blocked),
+                JSON.stringify(u.extra && typeof u.extra === 'object' ? u.extra : {}),
+              ]
+            );
+            if (ins.rows.length > 0) {
+              groupAccountId = ins.rows[0].id;
+              createdAccounts++;
+            } else {
+              // Username collision fallback: insert with NULL username
+              const fallbackIns = await client.query(
+                `INSERT INTO group_accounts (
+                   group_id, email, email_verified, username, name, password_hash,
+                   google_linked, google_id, mfa_enabled, is_blocked, extra, created_at, updated_at
+                 ) VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW(), NOW())
+                 RETURNING id`,
+                [
+                  groupId,
+                  emailKey,
+                  Boolean(u.email_verified),
+                  u.name || null,
+                  u.password_hash || null,
+                  Boolean(u.google_linked),
+                  u.google_id || null,
+                  Boolean(u.mfa_enabled),
+                  Boolean(u.is_blocked),
+                  JSON.stringify(u.extra && typeof u.extra === 'object' ? u.extra : {}),
+                ]
+              );
+              groupAccountId = fallbackIns.rows[0].id;
+              createdAccounts++;
+            }
+          }
+          seenEmails.set(emailKey, groupAccountId);
+        }
+
+        await client.query(
+          'UPDATE users SET group_account_id = $1, updated_at = NOW() WHERE id = $2',
+          [groupAccountId, u.id]
+        );
+        linkedUsers++;
+
+        // Migrate enabled per-app MFA into group_account_mfa if none exists yet
+        if (u.mfa_enabled) {
+          const mfaRes = await client.query(
+            'SELECT mfa_enabled, secret_encrypted, backup_codes, confirmed_at FROM user_mfa_settings WHERE user_id = $1 AND mfa_enabled = true LIMIT 1',
+            [u.id]
+          );
+          if (mfaRes.rows.length > 0) {
+            const m = mfaRes.rows[0];
+            await client.query(
+              `INSERT INTO group_account_mfa (
+                 group_account_id, mfa_enabled, secret_encrypted, backup_codes, confirmed_at, created_at, updated_at
+               ) VALUES ($1, true, $2, $3::jsonb, $4, NOW(), NOW())
+               ON CONFLICT (group_account_id) DO NOTHING`,
+              [groupAccountId, m.secret_encrypted, JSON.stringify(m.backup_codes || []), m.confirmed_at || new Date()]
+            );
+            await client.query(
+              'UPDATE group_accounts SET mfa_enabled = true WHERE id = $1',
+              [groupAccountId]
+            );
+          }
+        }
+      }
+
+      await client.query(
+        `UPDATE app_groups SET account_mode = 'unified_account', updated_at = NOW() WHERE id = $1`,
+        [groupId]
+      );
+
+      await client.query('COMMIT');
+
+      res.json({
+        success: true,
+        message: 'Group migrated to Unified Account Manager mode successfully',
+        data: {
+          account_mode: 'unified_account',
+          group_accounts_created: createdAccounts,
+          users_linked: linkedUsers,
+        },
+      });
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    console.error('migrateGroupToUnifiedAccounts error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to migrate group to unified accounts',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * Switch group account_mode ('per_app' or 'unified_account').
+ * PUT /group-settings/:groupId/account-mode
+ */
+const setGroupAccountMode = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+    const { account_mode } = req.body || {};
+
+    if (!['per_app', 'unified_account'].includes(account_mode)) {
+      return res.status(400).json({
+        success: false,
+        message: 'account_mode must be per_app or unified_account',
+      });
+    }
+
+    const groupCheck = await pool.query(
+      'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    if (account_mode === 'unified_account') {
+      return migrateGroupToUnifiedAccounts(req, res);
+    }
+
+    await pool.query(
+      `UPDATE app_groups SET account_mode = 'per_app', updated_at = NOW() WHERE id = $1`,
+      [groupId]
+    );
+
+    res.json({
+      success: true,
+      message: 'Group switched to per-app account mode',
+      data: { account_mode: 'per_app' },
+    });
+  } catch (error) {
+    console.error('setGroupAccountMode error:', error);
+    res.status(500).json({ success: false, message: 'Failed to update account mode', error: error.message });
+  }
+};
+
+/**
+ * Save structured Account Center branding JSON + optional URL slug.
+ * PUT /group-settings/:groupId/account-center-branding
+ */
+const updateAccountCenterBranding = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+    const { branding, group_slug } = req.body || {};
+
+    const groupCheck = await pool.query(
+      'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    const sanitized = sanitizeBrandingConfig(branding);
+    let normalizedSlug = null;
+    if (typeof group_slug === 'string' && group_slug.trim()) {
+      normalizedSlug = generateGroupSlug(group_slug);
+      const conflict = await pool.query(
+        'SELECT id FROM app_groups WHERE LOWER(group_slug) = LOWER($1) AND id <> $2 LIMIT 1',
+        [normalizedSlug, groupId]
+      );
+      if (conflict.rows.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `The slug "${normalizedSlug}" is already in use by another group`,
+        });
+      }
+    }
+
+    await pool.query(
+      `UPDATE app_groups
+       SET account_center_branding = $1::jsonb,
+           group_slug = COALESCE($2, group_slug),
+           updated_at = NOW()
+       WHERE id = $3`,
+      [JSON.stringify(sanitized), normalizedSlug, groupId]
+    );
+
+    res.json({
+      success: true,
+      message: 'Account Center branding saved',
+      data: {
+        group_slug: normalizedSlug,
+        account_center_branding: sanitized,
+      },
+    });
+  } catch (error) {
+    console.error('updateAccountCenterBranding error:', error);
+    res.status(500).json({ success: false, message: 'Failed to save branding', error: error.message });
+  }
+};
+
+/**
+ * Register a custom domain for a group's Account Center and return DNS verification records.
+ * POST /group-settings/:groupId/account-domain
+ */
+const registerCustomAccountDomain = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+    const { domain } = req.body || {};
+
+    const normalized = normalizeDomain(domain);
+    if (!normalized) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid domain (e.g., accounts.example.com)',
+      });
+    }
+
+    const groupCheck = await pool.query(
+      'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    const dup = await pool.query(
+      'SELECT id FROM app_groups WHERE LOWER(custom_account_domain) = $1 AND id <> $2 LIMIT 1',
+      [normalized, groupId]
+    );
+    if (dup.rows.length > 0) {
+      return res.status(409).json({ success: false, message: 'This domain is already connected to another group' });
+    }
+
+    const verifyToken = `mspk-verify-${crypto.randomBytes(16).toString('hex')}`;
+    const cnameTarget = process.env.ACCOUNTS_DEFAULT_DOMAIN || 'accounts.mspkapps.in';
+
+    await pool.query(
+      `UPDATE app_groups
+       SET custom_account_domain = $1,
+           custom_domain_status = 'pending',
+           custom_domain_verify_token = $2,
+           custom_domain_verified_at = NULL,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [normalized, verifyToken, groupId]
+    );
+
+    res.json({
+      success: true,
+      message: 'Custom domain registered. Add the DNS records below and click Verify.',
+      data: {
+        domain: normalized,
+        status: 'pending',
+        dns_records: [
+          { type: 'TXT', host: `_auth-verify.${normalized}`, value: verifyToken },
+          { type: 'CNAME', host: normalized, value: cnameTarget },
+        ],
+      },
+    });
+  } catch (error) {
+    console.error('registerCustomAccountDomain error:', error);
+    res.status(500).json({ success: false, message: 'Failed to register custom domain', error: error.message });
+  }
+};
+
+/**
+ * Verify DNS TXT + CNAME ownership for a group's custom Account Center domain.
+ * POST /group-settings/:groupId/account-domain/verify
+ */
+const verifyCustomAccountDomain = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+
+    const groupCheck = await pool.query(
+      `SELECT id, custom_account_domain, custom_domain_verify_token
+       FROM app_groups WHERE id = $1 AND developer_id = $2`,
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    const { custom_account_domain: domain, custom_domain_verify_token: token } = groupCheck.rows[0];
+    if (!domain || !token) {
+      return res.status(400).json({ success: false, message: 'No custom domain registered for this group' });
+    }
+
+    const expectedCname = normalizeDomain(process.env.ACCOUNTS_DEFAULT_DOMAIN || 'accounts.mspkapps.in');
+    let txtMatched = false;
+    let cnameMatched = false;
+
+    try {
+      const txtRecords = await dns.resolveTxt(`_auth-verify.${domain}`);
+      txtMatched = txtRecords.some((chunks) => chunks.join('').trim() === token);
+    } catch (_) {
+      txtMatched = false;
+    }
+
+    try {
+      const cnames = await dns.resolveCname(domain);
+      cnameMatched = cnames.some((c) => normalizeDomain(c) === expectedCname);
+    } catch (_) {
+      cnameMatched = false;
+    }
+
+    if (txtMatched && cnameMatched) {
+      await pool.query(
+        `UPDATE app_groups
+         SET custom_domain_status = 'verified',
+             custom_domain_verified_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [groupId]
+      );
+      return res.json({
+        success: true,
+        message: `Domain ${domain} verified successfully`,
+        data: { domain, status: 'verified', txt_verified: true, cname_verified: true },
+      });
+    }
+
+    await pool.query(
+      `UPDATE app_groups SET custom_domain_status = 'failed', updated_at = NOW() WHERE id = $1`,
+      [groupId]
+    );
+
+    res.status(400).json({
+      success: false,
+      message: 'DNS verification failed. Confirm both TXT and CNAME records have propagated.',
+      data: { domain, status: 'failed', txt_verified: txtMatched, cname_verified: cnameMatched },
+    });
+  } catch (error) {
+    console.error('verifyCustomAccountDomain error:', error);
+    res.status(500).json({ success: false, message: 'Failed to verify custom domain', error: error.message });
+  }
+};
+
+/**
+ * Remove a group's custom Account Center domain.
+ * DELETE /group-settings/:groupId/account-domain
+ */
+const removeCustomAccountDomain = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+
+    const groupCheck = await pool.query(
+      'SELECT id FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+
+    await pool.query(
+      `UPDATE app_groups
+       SET custom_account_domain = NULL,
+           custom_domain_status = 'none',
+           custom_domain_verify_token = NULL,
+           custom_domain_verified_at = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [groupId]
+    );
+
+    res.json({ success: true, message: 'Custom domain removed' });
+  } catch (error) {
+    console.error('removeCustomAccountDomain error:', error);
+    res.status(500).json({ success: false, message: 'Failed to remove custom domain', error: error.message });
+  }
+};
+
 module.exports = {
   getGroupSettings,
   updateGroupSettings,
@@ -1392,5 +1844,11 @@ module.exports = {
   deleteExtraFieldData,
   detectCommonModeConflicts,
   enableCommonMode,
-  disableCommonMode
+  disableCommonMode,
+  migrateGroupToUnifiedAccounts,
+  setGroupAccountMode,
+  updateAccountCenterBranding,
+  registerCustomAccountDomain,
+  verifyCustomAccountDomain,
+  removeCustomAccountDomain,
 };

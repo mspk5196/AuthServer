@@ -795,4 +795,176 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.ok(siblingSync.params.includes('New Name'));
     assert.ok(siblingSync.params.includes('old@example.com'));
   });
+
+  it('sanitizeBrandingConfig and normalizeDomain strip unsafe values', () => {
+    const {
+      sanitizeBrandingConfig,
+      normalizeDomain,
+      generateGroupSlug,
+    } = require('../src/utils/groupAccountHelper');
+
+    const safe = sanitizeBrandingConfig({
+      display_name: '<b>Meta Suite</b>',
+      logo_url: 'javascript:alert(1)',
+      terms_url: 'https://example.com/terms',
+      primary_color: 'not-a-color',
+      accent_color: '#10B981',
+      layout_preset: 'evil-layout',
+      font_family: 'Comic Sans',
+      sections: { mfa: false },
+    });
+
+    assert.equal(safe.display_name, 'bMeta Suite/b');
+    assert.equal(safe.logo_url, '');
+    assert.equal(safe.terms_url, 'https://example.com/terms');
+    assert.equal(safe.primary_color, '#4f46e5');
+    assert.equal(safe.accent_color, '#10b981');
+    assert.equal(safe.layout_preset, 'sidebar-dashboard');
+    assert.equal(safe.font_family, 'Inter');
+    assert.equal(safe.sections.mfa, false);
+    assert.equal(safe.sections.connected_apps, true);
+
+    assert.equal(normalizeDomain('https://Accounts.Example.COM/path'), 'accounts.example.com');
+    assert.equal(normalizeDomain('invalid domain!'), '');
+    assert.equal(generateGroupSlug('MSPK Apps Suite!'), 'mspk-apps-suite');
+  });
+
+  it('accountCenter SSO ticket create/redeem and logoutAllApps work with unified group_accounts', async () => {
+    const jwt = require('jsonwebtoken');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const { hashTicket } = require('../src/utils/groupAccountHelper');
+    const queries = [];
+    let savedHash = null;
+
+    const bearer = jwt.sign(
+      { userId: 'u-app1', appId: 'app-1', email: 'meta@example.com', groupAccountId: 'ga-1' },
+      process.env.JWT_SECRET,
+      { expiresIn: '1h' }
+    );
+
+    mockPool.query = async (sql, params) => {
+      queries.push({ sql, params });
+      if (sql.includes('FROM users u') && sql.includes('da.group_id')) {
+        return { rows: [{ id: 'u-app1', app_id: 'app-1', group_id: 'grp-1', group_account_id: 'ga-1', is_blocked: false }] };
+      }
+      if (sql.includes('FROM app_groups ag')) {
+        return { rows: [{ id: 'grp-1', name: 'Suite', account_mode: 'unified_account', mfa_policy: 'optional' }] };
+      }
+      if (sql.includes('FROM dev_apps WHERE id = $1 AND group_id = $2')) {
+        return { rows: [{ id: 'app-2', app_name: 'App Two' }] };
+      }
+      if (sql.includes('INSERT INTO group_sso_tickets')) {
+        savedHash = params[4];
+        return { rows: [] };
+      }
+      if (sql.includes('DELETE FROM user_refresh_tokens urt')) {
+        return { rowCount: 3, rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    const ticketRes = createMockRes();
+    await accountCenter.createSsoTicket(
+      {
+        headers: { authorization: `Bearer ${bearer}` },
+        devApp: { id: 'app-1', group_id: 'grp-1' },
+        body: { target_app_id: 'app-2' },
+      },
+      ticketRes
+    );
+    assert.equal(ticketRes.statusCode, 200);
+    assert.equal(ticketRes.body.success, true);
+    assert.equal(hashTicket(ticketRes.body.data.ticket), savedHash);
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        if (sql.includes('UPDATE group_sso_tickets')) {
+          return params[0] === savedHash
+            ? { rows: [{ id: 't-1', group_account_id: 'ga-1', group_id: 'grp-1', target_app_id: 'app-2' }] }
+            : { rows: [] };
+        }
+        if (sql.includes('SELECT * FROM group_accounts WHERE id = $1')) {
+          return {
+            rows: [{
+              id: 'ga-1',
+              email: 'meta@example.com',
+              name: 'Meta User',
+              username: 'metauser',
+              email_verified: true,
+              google_linked: false,
+              mfa_enabled: true,
+              is_blocked: false,
+            }],
+          };
+        }
+        if (sql.includes('SELECT * FROM users WHERE app_id = $1')) {
+          return { rows: [{ id: 'u-app2', app_id: 'app-2', group_account_id: 'ga-1', email: 'meta@example.com', name: 'Meta User', username: 'metauser', email_verified: true, google_linked: false }] };
+        }
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const redeemRes = createMockRes();
+    await accountCenter.redeemSsoTicket(
+      {
+        devApp: { id: 'app-2', group_id: 'grp-1' },
+        body: { ticket: ticketRes.body.data.ticket },
+      },
+      redeemRes
+    );
+    assert.equal(redeemRes.statusCode, 200);
+    assert.equal(redeemRes.body.success, true);
+    assert.equal(redeemRes.body.data.user.group_account_id, 'ga-1');
+    assert.ok(redeemRes.body.data.access_token);
+
+    const logoutRes = createMockRes();
+    await accountCenter.logoutAllApps(
+      {
+        headers: { authorization: `Bearer ${bearer}` },
+        devApp: { id: 'app-1', group_id: 'grp-1' },
+      },
+      logoutRes
+    );
+    assert.equal(logoutRes.statusCode, 200);
+    assert.equal(logoutRes.body.data.sessions_revoked, 3);
+  });
+
+  it('migrateGroupToUnifiedAccounts creates canonical group_accounts and links users', async () => {
+    const groupSettings = require('../src/controllers/groupSettingsController');
+    const executed = [];
+
+    mockPool.query = async (sql) => {
+      if (sql.includes('FROM app_groups')) return { rows: [{ id: 'grp-1', name: 'My Suite' }] };
+      return { rows: [] };
+    };
+
+    mockPool.connect = async () => ({
+      query: async (sql, params) => {
+        executed.push({ sql, params });
+        if (sql.includes('SELECT u.*') && sql.includes('JOIN dev_apps da')) {
+          return {
+            rows: [
+              { id: 'u-1', email: 'One@Example.com', name: 'One', username: 'one', email_verified: true, password_hash: 'h1', mfa_enabled: false, is_blocked: false, extra: {} },
+              { id: 'u-2', email: 'one@example.com', name: 'One', username: 'one', email_verified: false, password_hash: 'h2', mfa_enabled: false, is_blocked: false, extra: {} },
+            ],
+          };
+        }
+        if (sql.includes('SELECT id FROM group_accounts')) return { rows: [] };
+        if (sql.includes('INSERT INTO group_accounts')) return { rows: [{ id: 'ga-100' }] };
+        return { rows: [] };
+      },
+      release: () => {},
+    });
+
+    const res = createMockRes();
+    await groupSettings.migrateGroupToUnifiedAccounts(
+      { user: { developerId: 'dev-1' }, params: { groupId: 'grp-1' } },
+      res
+    );
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.group_accounts_created, 1);
+    assert.equal(res.body.data.users_linked, 2);
+    assert.ok(executed.some((q) => q.sql.includes("account_mode = 'unified_account'")));
+  });
 });

@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.8.3"
+$env:VERSION = "v1.8.4"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Improved JWT session handling"
+git commit -m "Improved Notification UI in account center"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

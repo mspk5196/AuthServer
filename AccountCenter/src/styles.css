@@ -388,3 +388,55 @@ body {
   text-decoration: none;
   margin: 0 4px;
 }
+
+.ac-toast-container {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 400px;
+  width: calc(100% - 32px);
+  pointer-events: none;
+}
+
+.ac-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: calc(var(--ac-radius) * 0.75);
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  margin-bottom: 0;
+}
+
+.ac-toast-close {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: 0.75;
+}
+
+.ac-toast-close:hover {
+  opacity: 1;
+}
+
+@media (max-width: 640px) {
+  .ac-toast-container {
+    right: 16px;
+    left: 16px;
+    bottom: 14px;
+    width: auto;
+    max-width: none;
+  }
+}

@@ -1146,7 +1146,8 @@ const initiateRecoveryEmail = async (req, res) => {
     const auth = await authenticateEndUser(req, res);
     if (!auth) return;
     const { user } = auth;
-    const { recovery_email, primary_otp } = req.body || {};
+    const { recovery_email, primary_otp, primary_email_otp } = req.body || {};
+    const effectivePrimaryOtp = primary_otp || primary_email_otp;
 
     if (!user.group_account_id) {
       return res.status(400).json({ success: false, message: 'Unified group account required' });
@@ -1167,7 +1168,7 @@ const initiateRecoveryEmail = async (req, res) => {
       groupAccountId: user.group_account_id,
       purpose: 'recovery_email_primary',
       targetEmail: user.email,
-      otp: primary_otp,
+      otp: effectivePrimaryOtp,
     });
     if (!primaryOk) {
       return res.status(401).json({
@@ -1211,7 +1212,8 @@ const verifyRecoveryEmailTarget = async (req, res) => {
     const auth = await authenticateEndUser(req, res);
     if (!auth) return;
     const { user } = auth;
-    const { otp } = req.body || {};
+    const { otp, recovery_email_otp } = req.body || {};
+    const effectiveTargetOtp = otp || recovery_email_otp;
 
     if (!user.group_account_id) {
       return res.status(400).json({ success: false, message: 'Unified group account required' });
@@ -1230,7 +1232,7 @@ const verifyRecoveryEmailTarget = async (req, res) => {
       groupAccountId: ga.id,
       purpose: 'recovery_email_target',
       targetEmail: ga.recovery_email_pending,
-      otp,
+      otp: effectiveTargetOtp,
     });
     if (!targetOk) {
       return res.status(401).json({ success: false, message: 'Invalid or expired recovery email OTP' });

@@ -677,6 +677,7 @@ export default function App() {
           body: JSON.stringify({
             password: mfaActionPassword || undefined,
             email_otp: mfaActionOtp,
+            code: disableMfaCode,
           }),
         }
       );
@@ -686,6 +687,7 @@ export default function App() {
       setShowRegenerateCodesForm(false);
       setMfaActionPassword('');
       setMfaActionOtp('');
+      setDisableMfaCode('');
       setNotice('New backup codes generated. Previous codes are now invalid.');
     } catch (err) {
       setError(err.message);
@@ -706,7 +708,7 @@ export default function App() {
           body: JSON.stringify({
             recovery_email: recoveryTargetEmail,
             password: mfaActionPassword || undefined,
-            primary_email_otp: recoveryPrimaryOtp,
+            primary_otp: recoveryPrimaryOtp,
           }),
         }
       );
@@ -735,7 +737,7 @@ export default function App() {
         {
           method: 'POST',
           headers: authHeaders(),
-          body: JSON.stringify({ recovery_email_otp: recoveryTargetOtp }),
+          body: JSON.stringify({ otp: recoveryTargetOtp }),
         }
       );
       const data = await res.json();
@@ -1480,11 +1482,19 @@ export default function App() {
                                 type="button"
                                 className="ac-btn ac-btn-secondary"
                                 disabled={otpSending}
-                                onClick={() => handleSendSecurityOtp('backup_codes_regenerate')}
+                                onClick={() => handleSendSecurityOtp('mfa_backup_regen')}
                               >
                                 {otpSending ? 'Sending...' : 'Send Email OTP'}
                               </button>
                             </div>
+                            <input
+                              className="ac-input"
+                              style={{ marginBottom: 10 }}
+                              placeholder="6-digit Authenticator code"
+                              value={disableMfaCode}
+                              onChange={(e) => setDisableMfaCode(e.target.value)}
+                              required
+                            />
                             <button type="submit" className="ac-btn">Generate New Codes</button>
                           </form>
                         ) : null}
@@ -1741,6 +1751,37 @@ export default function App() {
         </a>
         {branding.support_email ? <a href={`mailto:${branding.support_email}`}>Support</a> : null}
       </footer>
+
+      {error || notice ? (
+        <div className="ac-toast-container" role="status" aria-live="polite">
+          {error ? (
+            <div className="ac-toast ac-alert-error">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="ac-toast-close"
+                aria-label="Dismiss error"
+                onClick={() => setError('')}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+          {notice ? (
+            <div className="ac-toast ac-alert-success">
+              <span>{notice}</span>
+              <button
+                type="button"
+                className="ac-toast-close"
+                aria-label="Dismiss notification"
+                onClick={() => setNotice('')}
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -7,7 +7,10 @@ const { buildCommonPasswordEmail } = require('../templates/emailTemplates');
 const {
   sanitizeBrandingConfig,
   normalizeDomain,
+  RESERVED_GROUP_SLUGS,
   generateGroupSlug,
+  isValidGroupSlug,
+  generateUniqueGroupSlug,
   getGroupMeta,
   isUnifiedGroup,
   findOrCreateGroupAccount,
@@ -469,6 +472,18 @@ const getGroupUsersWithStatus = async (req, res) => {
     // In unified_account mode, return 1 canonical row per group_accounts identity
     const groupMeta = await getGroupMeta(groupId).catch(() => null);
     if (isUnifiedGroup(groupMeta)) {
+      // Self-heal any unlinked app users (e.g. manually added in CPanel) into group_accounts
+      const unlinkedApps = await pool.query(
+        `SELECT DISTINCT u.app_id
+         FROM users u
+         JOIN dev_apps da ON u.app_id = da.id
+         WHERE da.group_id = $1 AND u.group_account_id IS NULL`,
+        [groupId]
+      ).catch(() => ({ rows: [] }));
+      for (const row of unlinkedApps.rows) {
+        await reconcileAppUsersIntoUnifiedGroup(pool, { appId: row.app_id, groupId }).catch(() => {});
+      }
+
       const uFilters = [];
       const uParams = [groupId, searchPattern];
       let uIdx = 3;
@@ -2061,24 +2076,119 @@ const setGroupAccountMode = async (req, res) => {
  * Save structured Account Center branding JSON + optional URL slug.
  * PUT /group-settings/:groupId/account-center-branding
  */
-const updateAccountCenterBranding = async (req, res) => {
+const checkGroupSlugAvailability = async (req, res) => {
   try {
     const developerId = req.user.developerId;
     const { groupId } = req.params;
-    const { branding, group_slug } = req.body || {};
+    const rawSlug = typeof req.query?.slug === 'string' ? req.query.slug : '';
 
     const groupCheck = await pool.query(
-      'SELECT id, name FROM app_groups WHERE id = $1 AND developer_id = $2',
+      'SELECT id, group_slug FROM app_groups WHERE id = $1 AND developer_id = $2',
       [groupId, developerId]
     );
     if (groupCheck.rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Group not found' });
     }
 
+    if (!rawSlug.trim()) {
+      return res.status(400).json({ success: false, message: 'Slug is required' });
+    }
+
+    const normalized = generateGroupSlug(rawSlug);
+    if (RESERVED_GROUP_SLUGS.has(normalized)) {
+      const suggested = await generateUniqueGroupSlug(pool, normalized, groupId);
+      return res.json({
+        success: true,
+        data: {
+          slug: normalized,
+          available: false,
+          reason: 'This slug is reserved by the platform.',
+          suggested_slug: suggested,
+        },
+      });
+    }
+    if (!isValidGroupSlug(normalized)) {
+      return res.json({
+        success: true,
+        data: {
+          slug: normalized,
+          available: false,
+          reason: 'Slug must be 2–64 lowercase letters, numbers, or hyphens.',
+        },
+      });
+    }
+
+    const conflict = await pool.query(
+      'SELECT id FROM app_groups WHERE LOWER(group_slug) = LOWER($1) AND id <> $2 LIMIT 1',
+      [normalized, groupId]
+    );
+    if (conflict.rows.length > 0) {
+      const suggested = await generateUniqueGroupSlug(pool, normalized, groupId);
+      return res.json({
+        success: true,
+        data: {
+          slug: normalized,
+          available: false,
+          reason: `The slug "${normalized}" is already taken.`,
+          suggested_slug: suggested,
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        slug: normalized,
+        available: true,
+      },
+    });
+  } catch (error) {
+    console.error('checkGroupSlugAvailability error:', error);
+    res.status(500).json({ success: false, message: 'Failed to check slug availability' });
+  }
+};
+
+const updateAccountCenterBranding = async (req, res) => {
+  try {
+    const developerId = req.user.developerId;
+    const { groupId } = req.params;
+    const { branding, group_slug, verified_slug } = req.body || {};
+
+    const groupCheck = await pool.query(
+      'SELECT id, name, group_slug FROM app_groups WHERE id = $1 AND developer_id = $2',
+      [groupId, developerId]
+    );
+    if (groupCheck.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Group not found' });
+    }
+    const currentSlug = (groupCheck.rows[0].group_slug || '').trim().toLowerCase();
+
     const sanitized = sanitizeBrandingConfig(branding);
     let normalizedSlug = null;
     if (typeof group_slug === 'string' && group_slug.trim()) {
       normalizedSlug = generateGroupSlug(group_slug);
+      if (RESERVED_GROUP_SLUGS.has(normalizedSlug)) {
+        return res.status(400).json({
+          success: false,
+          message: `The slug "${normalizedSlug}" is reserved and cannot be used.`,
+        });
+      }
+      if (!isValidGroupSlug(normalizedSlug)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Slug must be 2–64 lowercase letters, numbers, or hyphens.',
+        });
+      }
+      if (normalizedSlug !== currentSlug) {
+        const verifiedNorm = typeof verified_slug === 'string' ? generateGroupSlug(verified_slug) : '';
+        if (!verifiedNorm || verifiedNorm !== normalizedSlug) {
+          return res.status(400).json({
+            success: false,
+            error: 'SLUG_NOT_VERIFIED',
+            message: 'Please check slug availability before saving a new URL slug.',
+          });
+        }
+      }
       const conflict = await pool.query(
         'SELECT id FROM app_groups WHERE LOWER(group_slug) = LOWER($1) AND id <> $2 LIMIT 1',
         [normalizedSlug, groupId]
@@ -2104,11 +2214,17 @@ const updateAccountCenterBranding = async (req, res) => {
       success: true,
       message: 'Account Center branding saved',
       data: {
-        group_slug: normalizedSlug,
+        group_slug: normalizedSlug || currentSlug || null,
         account_center_branding: sanitized,
       },
     });
   } catch (error) {
+    if (error.code === '23505') {
+      return res.status(409).json({
+        success: false,
+        message: 'That URL slug is already in use by another group.',
+      });
+    }
     console.error('updateAccountCenterBranding error:', error);
     res.status(500).json({ success: false, message: 'Failed to save branding', error: error.message });
   }
@@ -2347,6 +2463,7 @@ module.exports = {
   getUnifiedMigrationPreview,
   migrateGroupToUnifiedAccounts,
   setGroupAccountMode,
+  checkGroupSlugAvailability,
   updateAccountCenterBranding,
   registerCustomAccountDomain,
   verifyCustomAccountDomain,

@@ -15,6 +15,7 @@ const {
   hashTicket,
   getGroupMeta,
   isUnifiedGroup,
+  findOrCreateGroupAccount,
   ensureAppMembership,
   mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
@@ -1355,12 +1356,45 @@ const publicAccountCenterLogin = async (req, res) => {
     const primaryApp = appRes.rows[0];
 
     const identifier = String(email).trim().toLowerCase();
-    const gaRes = await pool.query(
+    let gaRes = await pool.query(
       `SELECT * FROM group_accounts
        WHERE group_id = $1 AND (LOWER(email) = $2 OR LOWER(username) = $2)
        LIMIT 1`,
       [group.id, identifier]
     );
+    if (gaRes.rows.length === 0) {
+      // Self-heal if user exists in an app of this group without a linked group_accounts row
+      const unlinkedRes = await pool.query(
+        `SELECT u.*
+         FROM users u
+         JOIN dev_apps da ON u.app_id = da.id
+         WHERE da.group_id = $1
+           AND u.group_account_id IS NULL
+           AND (LOWER(u.email) = $2 OR LOWER(u.username) = $2)
+         ORDER BY u.created_at ASC
+         LIMIT 1`,
+        [group.id, identifier]
+      );
+      if (unlinkedRes.rows.length > 0) {
+        const u = unlinkedRes.rows[0];
+        const { account: linkedGa } = await findOrCreateGroupAccount(pool, {
+          groupId: group.id,
+          email: u.email,
+          emailVerified: u.email_verified,
+          username: u.username,
+          name: u.name,
+          passwordHash: u.password_hash,
+          googleLinked: Boolean(u.google_id),
+          googleId: u.google_id || null,
+          extra: u.extra || {},
+        });
+        await pool.query(
+          'UPDATE users SET group_account_id = $1, updated_at = NOW() WHERE id = $2',
+          [linkedGa.id, u.id]
+        );
+        gaRes = { rows: [linkedGa] };
+      }
+    }
     if (gaRes.rows.length === 0) {
       return res.status(401).json({ success: false, message: 'Invalid email or password' });
     }

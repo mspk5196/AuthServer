@@ -121,6 +121,23 @@ const normalizeDomain = (rawDomain) => {
   return DOMAIN_RE.test(d) ? d : '';
 };
 
+const RESERVED_GROUP_SLUGS = new Set([
+  'mfa',
+  'api',
+  'auth',
+  'login',
+  'logout',
+  'register',
+  'recovery',
+  'admin',
+  'health',
+  'assets',
+  'static',
+  'public',
+  'robots.txt',
+  'sitemap.xml',
+]);
+
 const generateGroupSlug = (name) => {
   const base = String(name || 'group')
     .toLowerCase()
@@ -128,6 +145,37 @@ const generateGroupSlug = (name) => {
     .replace(/^-+|-+$/g, '')
     .slice(0, 60);
   return base || 'group';
+};
+
+const isValidGroupSlug = (slug) =>
+  typeof slug === 'string' &&
+  slug.length >= 2 &&
+  slug.length <= 64 &&
+  /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) &&
+  !RESERVED_GROUP_SLUGS.has(slug);
+
+const generateUniqueGroupSlug = async (db, name, excludeGroupId = null) => {
+  let base = generateGroupSlug(name);
+  if (RESERVED_GROUP_SLUGS.has(base) || base.length < 2) {
+    base = `${base}-app`;
+  }
+
+  let candidate = base;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const existing = await db.query(
+      `SELECT id FROM app_groups
+       WHERE LOWER(group_slug) = LOWER($1)
+         AND ($2::uuid IS NULL OR id <> $2)
+       LIMIT 1`,
+      [candidate, excludeGroupId]
+    );
+    if (existing.rows.length === 0 && !RESERVED_GROUP_SLUGS.has(candidate)) {
+      return candidate;
+    }
+    const suffix = crypto.randomBytes(3).toString('hex');
+    candidate = `${base.slice(0, 56)}-${suffix}`;
+  }
+  return `${base.slice(0, 50)}-${crypto.randomBytes(4).toString('hex')}`;
 };
 
 const hashTicket = (rawTicket) =>
@@ -385,7 +433,10 @@ module.exports = {
   DEFAULT_BRANDING,
   sanitizeBrandingConfig,
   normalizeDomain,
+  RESERVED_GROUP_SLUGS,
   generateGroupSlug,
+  isValidGroupSlug,
+  generateUniqueGroupSlug,
   hashTicket,
   getGroupMeta,
   isUnifiedGroup,

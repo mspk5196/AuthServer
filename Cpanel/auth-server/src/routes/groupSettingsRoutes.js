@@ -18,6 +18,7 @@ const {
   getUnifiedMigrationPreview,
   migrateGroupToUnifiedAccounts,
   setGroupAccountMode,
+  checkGroupSlugAvailability,
   updateAccountCenterBranding,
   registerCustomAccountDomain,
   verifyCustomAccountDomain,
@@ -35,6 +36,7 @@ router.put('/:groupId', updateGroupSettings);
 router.get('/:groupId/unified-migration-preview', getUnifiedMigrationPreview);
 router.put('/:groupId/account-mode', setGroupAccountMode);
 router.post('/:groupId/migrate-unified-accounts', migrateGroupToUnifiedAccounts);
+router.get('/:groupId/check-slug', checkGroupSlugAvailability);
 router.put('/:groupId/account-center-branding', updateAccountCenterBranding);
 router.post('/:groupId/account-domain', registerCustomAccountDomain);
 router.post('/:groupId/account-domain/verify', verifyCustomAccountDomain);

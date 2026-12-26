@@ -38,7 +38,12 @@ const DEFAULT_BRANDING = {
 
 export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
   const existingBranding = group?.account_center_branding || {};
+  const initialSlug = (group?.group_slug || '').trim().toLowerCase();
   const [groupSlug, setGroupSlug] = useState(group?.group_slug || '');
+  const [verifiedSlug, setVerifiedSlug] = useState(initialSlug);
+  const [slugCheckStatus, setSlugCheckStatus] = useState('idle'); // 'idle' | 'checking' | 'available' | 'unavailable'
+  const [slugCheckMessage, setSlugCheckMessage] = useState('');
+  const [suggestedSlug, setSuggestedSlug] = useState('');
   const [branding, setBranding] = useState({
     ...DEFAULT_BRANDING,
     ...existingBranding,
@@ -64,18 +69,75 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
     setTimeout(() => setMessage(''), 4000);
   };
 
+  const normalizedSlugInput = groupSlug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const slugChanged = Boolean(normalizedSlugInput && normalizedSlugInput !== initialSlug);
+  const canSaveBranding = !slugChanged || (slugCheckStatus === 'available' && verifiedSlug === normalizedSlugInput);
+
+  const handleCheckSlug = async () => {
+    if (!groupSlug.trim()) {
+      setSlugCheckStatus('unavailable');
+      setSlugCheckMessage('Enter a slug first.');
+      setVerifiedSlug('');
+      return;
+    }
+    setSlugCheckStatus('checking');
+    setSlugCheckMessage('');
+    setSuggestedSlug('');
+    try {
+      const resp = await api.get(
+        `/group-settings/${groupId}/check-slug?slug=${encodeURIComponent(groupSlug)}`,
+        token
+      );
+      if (!resp.success) throw new Error(resp.message || 'Check failed');
+      const result = resp.data || {};
+      if (result.slug) setGroupSlug(result.slug);
+      if (result.available) {
+        setSlugCheckStatus('available');
+        setVerifiedSlug(result.slug);
+        setSlugCheckMessage(`"${result.slug}" is available.`);
+      } else {
+        setSlugCheckStatus('unavailable');
+        setVerifiedSlug('');
+        setSlugCheckMessage(result.reason || 'This slug is not available.');
+        if (result.suggested_slug) setSuggestedSlug(result.suggested_slug);
+      }
+    } catch (err) {
+      setSlugCheckStatus('unavailable');
+      setVerifiedSlug('');
+      setSlugCheckMessage(err.message || 'Unable to verify slug');
+    }
+  };
+
   const handleSaveBranding = async (e) => {
     e.preventDefault();
+    if (!canSaveBranding) {
+      setError('Please check slug availability before saving.');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
       const resp = await api.put(
         `/group-settings/${groupId}/account-center-branding`,
-        { branding, group_slug: groupSlug || undefined },
+        {
+          branding,
+          group_slug: groupSlug || undefined,
+          verified_slug: slugChanged ? verifiedSlug : initialSlug || undefined,
+        },
         token
       );
       if (!resp.success) throw new Error(resp.message || 'Failed to save branding');
-      if (resp.data?.group_slug) setGroupSlug(resp.data.group_slug);
+      if (resp.data?.group_slug) {
+        setGroupSlug(resp.data.group_slug);
+        setVerifiedSlug(resp.data.group_slug);
+      }
+      setSlugCheckStatus('idle');
+      setSlugCheckMessage('');
+      setSuggestedSlug('');
       showNotice('Account Center branding saved.');
       if (onRefresh) await onRefresh();
     } catch (err) {
@@ -198,12 +260,56 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">URL Slug</label>
-                <input
-                  value={groupSlug}
-                  onChange={(e) => setGroupSlug(e.target.value)}
-                  placeholder="my-app-suite"
-                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
-                />
+                <div className="flex gap-2">
+                  <input
+                    value={groupSlug}
+                    onChange={(e) => {
+                      setGroupSlug(e.target.value);
+                      setVerifiedSlug('');
+                      setSlugCheckStatus('idle');
+                      setSlugCheckMessage('');
+                      setSuggestedSlug('');
+                    }}
+                    placeholder="my-app-suite"
+                    className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCheckSlug}
+                    disabled={slugCheckStatus === 'checking' || !groupSlug.trim()}
+                    className="px-2.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 whitespace-nowrap disabled:opacity-50"
+                  >
+                    {slugCheckStatus === 'checking' ? 'Checking...' : 'Check'}
+                  </button>
+                </div>
+                {slugCheckMessage ? (
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      slugCheckStatus === 'available' ? 'text-emerald-600' : 'text-rose-600'
+                    }`}
+                  >
+                    {slugCheckMessage}
+                    {suggestedSlug ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGroupSlug(suggestedSlug);
+                          setVerifiedSlug('');
+                          setSlugCheckStatus('idle');
+                          setSlugCheckMessage('');
+                          setSuggestedSlug('');
+                        }}
+                        className="ml-1.5 underline font-semibold text-indigo-600"
+                      >
+                        Use {suggestedSlug}
+                      </button>
+                    ) : null}
+                  </p>
+                ) : slugChanged ? (
+                  <p className="text-[11px] mt-1 text-amber-600">
+                    Click Check to verify availability before saving.
+                  </p>
+                ) : null}
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Display Name</label>
@@ -585,10 +691,15 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
           </div>
         </div>
 
-        <div className="flex justify-end pt-2 border-t border-slate-100">
+        <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+          {!canSaveBranding ? (
+            <span className="text-[11px] text-amber-600">
+              Check URL slug availability to enable saving.
+            </span>
+          ) : null}
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || !canSaveBranding}
             className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold disabled:opacity-50"
           >
             {saving ? 'Saving...' : 'Save Branding'}

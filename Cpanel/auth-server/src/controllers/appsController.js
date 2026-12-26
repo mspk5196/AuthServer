@@ -3,7 +3,13 @@ const jwt = require('jsonwebtoken');
 const pool = require('../config/db');
 const { sendDevEmail, sendAppUserEmail } = require('../utils/emailServiceClient');
 const { Parser } = require('json2csv');
-const { reconcileAppUsersIntoUnifiedGroup } = require('../utils/groupAccountHelper');
+const {
+  reconcileAppUsersIntoUnifiedGroup,
+  getGroupMeta,
+  isUnifiedGroup,
+  findOrCreateGroupAccount,
+  generateUniqueGroupSlug,
+} = require('../utils/groupAccountHelper');
 const {
   buildAppSupportEmailVerificationEmail,
   buildAppSupportEmailUpdateEmail,
@@ -443,12 +449,13 @@ const createAppGroup = async (req, res) => {
     }
 
     const publicApiKey = generatePublicApiKey();
+    const groupSlug = await generateUniqueGroupSlug(pool, name.trim());
 
     const insertRes = await pool.query(`
-      INSERT INTO app_groups (developer_id, name, public_api_key, created_at, updated_at)
-      VALUES ($1, $2, $3, NOW(), NOW())
-      RETURNING id, name, public_api_key, created_at, updated_at
-    `, [developerId, name.trim(), publicApiKey]);
+      INSERT INTO app_groups (developer_id, name, public_api_key, group_slug, created_at, updated_at)
+      VALUES ($1, $2, $3, $4, NOW(), NOW())
+      RETURNING id, name, public_api_key, group_slug, created_at, updated_at
+    `, [developerId, name.trim(), publicApiKey, groupSlug]);
 
     return res.status(201).json({
       success: true,
@@ -1219,7 +1226,7 @@ const createAppUser = async (req, res) => {
     const { appId } = req.params;
     const { email, password, name, username, email_verified = false } = req.body;
 
-    const owner = await pool.query('SELECT id, allow_email_signin, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
+    const owner = await pool.query('SELECT id, group_id, allow_email_signin, extra_fields FROM dev_apps WHERE id = $1 AND developer_id = $2', [appId, developerId]);
     if (!owner.rows.length) return res.status(404).json({ success: false, message: 'App not found' });
     if (!owner.rows[0].allow_email_signin) return res.status(403).json({ success: false, message: 'Email signup disabled for this app' });
 
@@ -1260,7 +1267,28 @@ const createAppUser = async (req, res) => {
           RETURNING id, email, name, username, email_verified, is_blocked, extra, created_at
         `, [appId, normalizedEmail, hash, normalizedName, normalizedUsername, isVerified, JSON.stringify(userExtra)]);
 
-    res.status(201).json({ success: true, data: formatUserRow(insert.rows[0]) });
+    const createdUser = insert.rows[0];
+    const appGroupId = owner.rows[0].group_id;
+    if (appGroupId) {
+      const groupMeta = await getGroupMeta(appGroupId).catch(() => null);
+      if (isUnifiedGroup(groupMeta)) {
+        const { account: groupAcc } = await findOrCreateGroupAccount(pool, {
+          groupId: appGroupId,
+          email: normalizedEmail,
+          emailVerified: isVerified,
+          username: normalizedUsername,
+          name: normalizedName,
+          passwordHash: hash,
+          extra: userExtra,
+        });
+        await pool.query(
+          'UPDATE users SET group_account_id = $1, updated_at = NOW() WHERE id = $2',
+          [groupAcc.id, createdUser.id]
+        );
+      }
+    }
+
+    res.status(201).json({ success: true, data: formatUserRow(createdUser) });
   } catch (err) {
     console.error('createAppUser error', err);
     res.status(500).json({ success: false, message: err.message });

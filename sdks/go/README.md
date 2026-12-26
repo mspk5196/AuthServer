@@ -17,4 +17,9 @@ resp, err := client.Login(ctx, "user@example.com", "password")
 
 // Protect routes
 http.Handle("/me", client.RequireAuth(myHandler))
+
+// Hosted Redirect 2FA & Step-Up
+stepUp, err := client.CreateMFAStepUpChallenge(ctx, accessToken, "https://app.example.com/mfa/callback", "confirm_payout", "state123", false)
+// Redirect user to stepUp["mfa_redirect_url"], then on callback:
+proof, err := client.ExchangeMFACode(ctx, callbackCode)
 ```

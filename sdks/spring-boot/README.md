@@ -27,5 +27,16 @@ public class AuthProxyController {
     public Map<String, Object> login(@RequestBody Map<String, String> body) throws Exception {
         return authClient.login(body.get("email"), body.get("password"));
     }
+
+    @PostMapping("/mfa/step-up")
+    public Map<String, Object> stepUp(@RequestHeader("Authorization") String bearer) throws Exception {
+        String token = bearer.replace("Bearer ", "");
+        return authClient.createMfaStepUpChallenge(token, "https://app.example.com/mfa/callback", "confirm_payout", "state123", false);
+    }
+
+    @PostMapping("/mfa/exchange")
+    public Map<String, Object> exchange(@RequestBody Map<String, String> body) throws Exception {
+        return authClient.exchangeMfaCode(body.get("code"));
+    }
 }
 ```

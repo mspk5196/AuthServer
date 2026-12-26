@@ -1117,6 +1117,21 @@ router.post('/user/mfa/disable', requireAuth, async (req, res) => {
 });
 ```
 
+### Hosted Redirect-Based 2FA & Step-Up Verification (Recommended)
+
+Instead of building your own 2FA forms, you can redirect users to the hosted, group-branded 2FA page (`accounts.mspkapps.in/mfa`):
+
+1. **Allowlist your callback URLs** in **CPanel → App Settings → Allowed Hosted 2FA / Auth Redirect URLs** (e.g. `https://app.example.com/auth/mfa/callback`).
+2. **At Login**: Pass `redirectUri` and optional `state` to `authClient.login(...)` or `authClient.googleAuth(...)`. When 2FA is required or enforced, the response includes `mfa_redirect_url`—redirect the user's browser there.
+3. **On-Demand Step-Up 2FA (Sensitive Actions)**: Call `authClient.createMfaStepUpChallenge({ redirectUri, action, state })` with the user's Bearer token, and redirect to `mfa_redirect_url`.
+4. **Callback Exchange**: After verification, AuthServer redirects back to `redirect_uri?code=...&state=...`. Exchange the single-use 60-second `code` on your backend via `authClient.exchangeMfaCode(code)` (`POST /:apiKey/auth/mfa/exchange`) to receive session tokens (for login) or step-up proof (`verified: true`, `action`).
+
+### Account Center, Recovery Email & Group Slugs
+
+- **Hardened 2FA & Recovery Email**: Enabling/disabling 2FA or regenerating backup codes in Account Center requires the account password (if set) and an Email OTP. Users can also configure a dual-verified **Recovery Email** used only for emergency account recovery (resets password, disables 2FA, revokes sessions) and security alerts.
+- **Unique Group URL Slugs**: Creating a group auto-assigns a unique slug (appending random characters on collision). Changing the slug in **CPanel → Group Settings → Account Center Branding** requires clicking **Check** to verify availability before saving.
+- **System Theme & Multi-Group Isolation**: Account Center automatically adapts to `light` / `dark` / `system` OS theme while preserving your group branding, and isolates sessions per group slug/domain.
+
 ---
 
 ## Implementation Examples

@@ -4,7 +4,7 @@ require('dotenv').config();
 /**
  * Generate JWT tokens
  */
-const generateTokens = (payload) => {
+const generateTokens = (payload, refreshExpiresIn = null) => {
   const accessToken = jwt.sign(payload, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRE || '15m',
     issuer: 'mspk-apps-auth',
@@ -12,7 +12,7 @@ const generateTokens = (payload) => {
   });
 
   const refreshToken = jwt.sign(payload, process.env.JWT_REFRESH_SECRET, {
-    expiresIn: process.env.JWT_REFRESH_EXPIRE || '7d',
+    expiresIn: refreshExpiresIn || process.env.JWT_REFRESH_EXPIRE || '7d',
     issuer: 'mspk-apps-auth',
     audience: 'mspk-apps-auth-developers'
   });

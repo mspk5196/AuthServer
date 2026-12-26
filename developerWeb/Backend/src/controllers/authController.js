@@ -8,7 +8,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { isDeveloperMFAEnabled, verifyDeveloperMFA } = require('../utils/mfaHelper');
 require('dotenv').config();
 const { passwordEncryptAES } = require('../utils/decryptAES')
-const { setAuthCookies, clearAuthCookies } = require('../utils/cookies');
+const { setAuthCookies, clearAuthCookies, getRefreshExpiryDate } = require('../utils/cookies');
 const { sendMail } = require("../utils/mailer.js");
 const {
   buildVerifyAccountEmail,
@@ -177,12 +177,19 @@ const refreshToken = async (req, res) => {
     }
 
     // Check DB for stored refresh token
-    const dbRes = await pool.query('SELECT user_id FROM refresh_tokens WHERE token = $1 AND expires_at > NOW()', [refreshToken]);
+    const dbRes = await pool.query('SELECT user_id, expires_at FROM refresh_tokens WHERE token = $1 AND expires_at > NOW()', [refreshToken]);
     if (dbRes.rows.length === 0) {
       return res.status(403).json({ success: false, message: 'Refresh token not found or expired', error: 'INVALID_REFRESH_TOKEN' });
     }
 
     const userId = dbRes.rows[0].user_id;
+    const originalExpiresAt = new Date(dbRes.rows[0].expires_at);
+    const remainingMs = originalExpiresAt.getTime() - Date.now();
+    if (remainingMs <= 0) {
+      await pool.query('DELETE FROM refresh_tokens WHERE token = $1', [refreshToken]);
+      return res.status(403).json({ success: false, message: 'Session expired. Please sign in again.', error: 'INVALID_REFRESH_TOKEN' });
+    }
+    const remainingSec = Math.max(1, Math.floor(remainingMs / 1000));
 
     // Build token payload from decoded
     const payload = {
@@ -194,16 +201,16 @@ const refreshToken = async (req, res) => {
       iat: Math.floor(Date.now() / 1000)
     };
 
-    const { accessToken: newAccess, refreshToken: newRefresh } = generateTokens(payload);
+    const { accessToken: newAccess, refreshToken: newRefresh } = generateTokens(payload, remainingSec);
 
-    // replace refresh token record in DB
+    // Replace refresh token record in DB while preserving original expires_at (non-sliding max session)
     await pool.query('BEGIN');
     await pool.query('DELETE FROM refresh_tokens WHERE token = $1', [refreshToken]);
-    await pool.query('INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())', [userId, newRefresh]);
+    await pool.query('INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())', [userId, newRefresh, originalExpiresAt]);
     await pool.query('COMMIT');
 
-    // Set cookies
-    setAuthCookies(res, newAccess, newRefresh);
+    // Set cookies with remaining refresh lifetime
+    setAuthCookies(res, newAccess, newRefresh, remainingMs);
 
     return res.status(200).json({ success: true, message: 'Token refreshed' });
   } catch (error) {
@@ -276,7 +283,7 @@ const exchangeOAuthTokens = async (req, res) => {
     }
 
     // Store refresh token in DB (replace any matching token)
-    await pool.query('INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())', [userId, refreshToken]);
+    await pool.query('INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())', [userId, refreshToken, getRefreshExpiryDate()]);
 
     // Set cookies similar to login
     // Set httpOnly cookies
@@ -494,8 +501,8 @@ const developerLogin = async (req, res) => {
 
     // Store refresh token in database
     await pool.query(
-      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())',
-      [developer.id, refreshToken]
+      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())',
+      [developer.id, refreshToken, getRefreshExpiryDate()]
     );
 
     // Set httpOnly cookies for access and refresh tokens
@@ -1870,8 +1877,8 @@ const googleCallback = async (req, res) => {
 
     // Store refresh token in database
     await pool.query(
-      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())',
-      [developer.id, refreshToken]
+      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())',
+      [developer.id, refreshToken, getRefreshExpiryDate()]
     );
 
     // Redirect to frontend with tokens

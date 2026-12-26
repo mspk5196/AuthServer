@@ -300,9 +300,10 @@ exports.verifyMFALogin = async (req, res) => {
     const { accessToken, refreshToken } = generateTokens(tokenPayload);
 
     // Store refresh token
+    const { getRefreshExpiryDate } = require('../utils/cookies');
     await pool.query(
-      "INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL '7 days', NOW())",
-      [dev.id, refreshToken]
+      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())',
+      [dev.id, refreshToken, getRefreshExpiryDate()]
     );
 
     // Set httpOnly cookies
@@ -650,9 +651,10 @@ exports.confirmMFAOnboarding = async (req, res) => {
 
     const { accessToken, refreshToken } = generateTokens(tokenPayload);
 
+    const { getRefreshExpiryDate: getMfaRefreshExpiry } = require('../utils/cookies');
     await pool.query(
-      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, NOW() + INTERVAL \'7 days\', NOW())',
-      [developer.id, refreshToken]
+      'INSERT INTO refresh_tokens (user_id, token, expires_at, created_at) VALUES ($1, $2, $3, NOW())',
+      [developer.id, refreshToken, getMfaRefreshExpiry()]
     );
 
     setAuthCookies(res, accessToken, refreshToken);

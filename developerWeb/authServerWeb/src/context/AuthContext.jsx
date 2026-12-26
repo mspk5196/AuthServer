@@ -93,8 +93,52 @@ export const AuthProvider = ({ children }) => {
     } finally {
       setDeveloper(null);
       tokenService.clearTokens();
+      try { localStorage.removeItem('dev_last_activity'); } catch {}
     }
   };
+
+  // Automatic idle inactivity logout (default: 30 minutes)
+  useEffect(() => {
+    if (!developer) return;
+    const idleMinutes = Number(import.meta.env.VITE_IDLE_TIMEOUT_MINUTES || 30);
+    if (!Number.isFinite(idleMinutes) || idleMinutes <= 0) return;
+    const idleMs = idleMinutes * 60 * 1000;
+    const STORAGE_KEY = 'dev_last_activity';
+
+    let lastRecorded = Date.now();
+    try { localStorage.setItem(STORAGE_KEY, String(lastRecorded)); } catch {}
+
+    const recordActivity = () => {
+      const now = Date.now();
+      if (now - lastRecorded < 5000) return;
+      lastRecorded = now;
+      try { localStorage.setItem(STORAGE_KEY, String(now)); } catch {}
+    };
+
+    const events = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, recordActivity, { passive: true }));
+
+    const interval = window.setInterval(() => {
+      let latest = lastRecorded;
+      try {
+        const stored = Number(localStorage.getItem(STORAGE_KEY));
+        if (Number.isFinite(stored) && stored > latest) latest = stored;
+      } catch {}
+      if (Date.now() - latest >= idleMs) {
+        window.clearInterval(interval);
+        logout().finally(() => {
+          if (window.location.pathname !== '/login') {
+            window.location.href = '/login?reason=idle';
+          }
+        });
+      }
+    }, 30000);
+
+    return () => {
+      window.clearInterval(interval);
+      events.forEach((ev) => window.removeEventListener(ev, recordActivity));
+    };
+  }, [developer]);
 
   const updateDeveloper = (updatedData) => {
     setDeveloper(prev => ({ ...prev, ...updatedData }));

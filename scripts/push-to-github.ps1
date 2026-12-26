@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.8.2"
+$env:VERSION = "v1.8.3"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Implemented automatic unique slug generation on group creation and mandatory slug availability checking before saving changes"
+git commit -m "Improved JWT session handling"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

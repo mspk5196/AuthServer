@@ -32,10 +32,18 @@ function getBaseCookieOptions() {
   return opts;
 }
 
-function setAuthCookies(res, accessToken, refreshToken) {
+function getRefreshExpiryDate() {
+  const ms = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d') || 7 * 24 * 60 * 60 * 1000;
+  return new Date(Date.now() + ms);
+}
+
+function setAuthCookies(res, accessToken, refreshToken, refreshMaxAgeOverrideMs = null) {
   const baseOpts = getBaseCookieOptions();
   const accessMaxAge = parseExpiryToMs(process.env.JWT_EXPIRE || '15m');
-  const refreshMaxAge = parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
+  const refreshMaxAge =
+    typeof refreshMaxAgeOverrideMs === 'number' && refreshMaxAgeOverrideMs > 0
+      ? refreshMaxAgeOverrideMs
+      : parseExpiryToMs(process.env.JWT_REFRESH_EXPIRE || '7d');
 
   const accessOpts = { ...baseOpts };
   if (accessMaxAge) accessOpts.maxAge = accessMaxAge;
@@ -85,6 +93,7 @@ function clearAuthCookies(res) {
 
 module.exports = {
   parseExpiryToMs,
+  getRefreshExpiryDate,
   getBaseCookieOptions,
   setAuthCookies,
   clearAuthCookies,

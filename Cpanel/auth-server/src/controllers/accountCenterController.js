@@ -518,6 +518,31 @@ const getAccountCenterOverview = async (req, res) => {
     if (!auth) return;
     const { user } = auth;
 
+    const requestedSlug = typeof req.query?.slug === 'string' ? req.query.slug.trim().toLowerCase() : '';
+    const requestedHost = typeof req.query?.host === 'string' ? normalizeDomain(req.query.host) : '';
+    if (requestedSlug || requestedHost) {
+      const targetGroupRes = requestedSlug
+        ? await pool.query(
+            `SELECT id FROM app_groups
+             WHERE LOWER(to_jsonb(app_groups)->>'group_slug') = $1 OR public_api_key = $2 LIMIT 1`,
+            [requestedSlug, String(req.query.slug).trim()]
+          )
+        : await pool.query(
+            `SELECT id FROM app_groups
+             WHERE LOWER(to_jsonb(app_groups)->>'custom_account_domain') = $1
+               AND COALESCE(to_jsonb(app_groups)->>'custom_domain_status', 'none') = 'verified' LIMIT 1`,
+            [requestedHost]
+          );
+      const targetGroupId = targetGroupRes.rows[0]?.id;
+      if (targetGroupId && user.group_id && targetGroupId !== user.group_id) {
+        return res.status(403).json({
+          success: false,
+          error: 'GROUP_MISMATCH',
+          message: 'Session belongs to a different Account Center group.',
+        });
+      }
+    }
+
     const groupMeta = user.group_id ? await getGroupMeta(user.group_id) : null;
 
     if (user.group_account_id && isUnifiedGroup(groupMeta)) {

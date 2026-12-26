@@ -8,6 +8,14 @@ const resolveSlugFromPath = () => {
   return path.split('/')[0];
 };
 
+const STORAGE_SCOPE = (() => {
+  const first = resolveSlugFromPath();
+  const s = first === 'mfa' ? '' : first;
+  return s ? `slug_${s}` : `host_${window.location.hostname}`;
+})();
+
+const storageKey = (base) => `${base}:${STORAGE_SCOPE}`;
+
 const safeHref = (url) => {
   if (typeof url !== 'string' || !url.trim()) return '';
   try {
@@ -35,9 +43,9 @@ export default function App() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [activeTab, setActiveTab] = useState('profile');
-  const [accessToken, setAccessToken] = useState(() => sessionStorage.getItem('ac_access_token') || '');
-  const [refreshToken, setRefreshToken] = useState(() => sessionStorage.getItem('ac_refresh_token') || '');
-  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('ac_api_key') || '');
+  const [accessToken, setAccessToken] = useState(() => sessionStorage.getItem(storageKey('ac_access_token')) || '');
+  const [refreshToken, setRefreshToken] = useState(() => sessionStorage.getItem(storageKey('ac_refresh_token')) || '');
+  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem(storageKey('ac_api_key')) || '');
   const [overview, setOverview] = useState(null);
 
   // Profile form state
@@ -175,11 +183,11 @@ export default function App() {
       const k = params.get('api_key');
       if (t) {
         setAccessToken(t);
-        sessionStorage.setItem('ac_access_token', t);
+        sessionStorage.setItem(storageKey('ac_access_token'), t);
       }
       if (k) {
         setApiKey(k);
-        sessionStorage.setItem('ac_api_key', k);
+        sessionStorage.setItem(storageKey('ac_api_key'), k);
       }
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     }
@@ -219,12 +227,12 @@ export default function App() {
               setMfaChallengeCode('');
               return;
             }
-            sessionStorage.setItem('ac_access_token', data.data.access_token);
+            sessionStorage.setItem(storageKey('ac_access_token'), data.data.access_token);
             if (data.data.refresh_token) {
-              sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+              sessionStorage.setItem(storageKey('ac_refresh_token'), data.data.refresh_token);
               setRefreshToken(data.data.refresh_token);
             }
-            sessionStorage.setItem('ac_api_key', data.data.api_key);
+            sessionStorage.setItem(storageKey('ac_api_key'), data.data.api_key);
             setAccessToken(data.data.access_token);
             setApiKey(data.data.api_key);
           } catch (err) {
@@ -342,10 +350,23 @@ export default function App() {
     Authorization: `Bearer ${accessToken}`,
   });
 
+  const clearScopedSession = () => {
+    sessionStorage.removeItem(storageKey('ac_access_token'));
+    sessionStorage.removeItem(storageKey('ac_refresh_token'));
+    sessionStorage.removeItem(storageKey('ac_api_key'));
+    setAccessToken('');
+    setRefreshToken('');
+    setApiKey('');
+    setOverview(null);
+  };
+
   const loadOverview = async () => {
     setError('');
+    const qs = slug
+      ? `slug=${encodeURIComponent(slug)}`
+      : `host=${encodeURIComponent(window.location.hostname)}`;
     try {
-      let res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
+      let res = await fetch(`${API_BASE}/api/v1/account-center/me/overview?${qs}`, {
         headers: authHeaders(),
       });
       if (res.status === 401 && refreshToken) {
@@ -356,25 +377,29 @@ export default function App() {
         });
         const refData = await refRes.json();
         if (refRes.ok && refData.success && refData.data?.access_token) {
-          sessionStorage.setItem('ac_access_token', refData.data.access_token);
+          sessionStorage.setItem(storageKey('ac_access_token'), refData.data.access_token);
           setAccessToken(refData.data.access_token);
-          res = await fetch(`${API_BASE}/api/v1/account-center/me/overview`, {
+          res = await fetch(`${API_BASE}/api/v1/account-center/me/overview?${qs}`, {
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${refData.data.access_token}`,
             },
           });
         } else {
-          sessionStorage.removeItem('ac_access_token');
-          sessionStorage.removeItem('ac_refresh_token');
-          setAccessToken('');
-          setRefreshToken('');
-          setOverview(null);
+          clearScopedSession();
         }
       }
       const data = await res.json();
+      if (res.status === 403 && data?.error === 'GROUP_MISMATCH') {
+        clearScopedSession();
+        return;
+      }
       if (!res.ok || !data.success) {
         throw new Error(data.message || 'Session expired');
+      }
+      if (config?.group_id && data.data?.group?.id && data.data.group.id !== config.group_id) {
+        clearScopedSession();
+        return;
       }
       setOverview(data.data);
       setNameInput(data.data.profile?.name || '');
@@ -408,12 +433,12 @@ export default function App() {
         setLoginPassword('');
         return;
       }
-      sessionStorage.setItem('ac_access_token', data.data.access_token);
+      sessionStorage.setItem(storageKey('ac_access_token'), data.data.access_token);
       if (data.data.refresh_token) {
-        sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+        sessionStorage.setItem(storageKey('ac_refresh_token'), data.data.refresh_token);
         setRefreshToken(data.data.refresh_token);
       }
-      sessionStorage.setItem('ac_api_key', data.data.api_key);
+      sessionStorage.setItem(storageKey('ac_api_key'), data.data.api_key);
       setAccessToken(data.data.access_token);
       setApiKey(data.data.api_key);
       setLoginPassword('');
@@ -438,12 +463,12 @@ export default function App() {
       if (!res.ok || !data.success) throw new Error(data.message || 'Invalid 2FA code');
       setMfaChallengeToken('');
       setMfaChallengeCode('');
-      sessionStorage.setItem('ac_access_token', data.data.access_token);
+      sessionStorage.setItem(storageKey('ac_access_token'), data.data.access_token);
       if (data.data.refresh_token) {
-        sessionStorage.setItem('ac_refresh_token', data.data.refresh_token);
+        sessionStorage.setItem(storageKey('ac_refresh_token'), data.data.refresh_token);
         setRefreshToken(data.data.refresh_token);
       }
-      sessionStorage.setItem('ac_api_key', data.data.api_key);
+      sessionStorage.setItem(storageKey('ac_api_key'), data.data.api_key);
       setAccessToken(data.data.access_token);
       setApiKey(data.data.api_key);
     } catch (err) {
@@ -921,12 +946,7 @@ export default function App() {
               type="button"
               className="ac-btn ac-btn-secondary"
               onClick={() => {
-                sessionStorage.removeItem('ac_access_token');
-                sessionStorage.removeItem('ac_refresh_token');
-                sessionStorage.removeItem('ac_api_key');
-                setAccessToken('');
-                setRefreshToken('');
-                setOverview(null);
+                clearScopedSession();
               }}
             >
               Exit

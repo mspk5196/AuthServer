@@ -91,8 +91,40 @@ class AuthClient:
     def register(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.request("POST", "/auth/register", payload)
 
-    def login(self, email: str, password: str) -> Dict[str, Any]:
-        return self.request("POST", "/auth/login", {"email": email, "password": password})
+    def login(
+        self,
+        email: str,
+        password: str,
+        redirect_uri: Optional[str] = None,
+        state: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"email": email, "password": password}
+        if redirect_uri:
+            payload["redirect_uri"] = redirect_uri
+        if state:
+            payload["state"] = state
+        return self.request("POST", "/auth/login", payload)
+
+    def create_mfa_step_up_challenge(
+        self,
+        access_token: str,
+        redirect_uri: str,
+        action: Optional[str] = None,
+        state: Optional[str] = None,
+        require_setup: bool = False,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "redirect_uri": redirect_uri,
+            "require_setup": require_setup,
+        }
+        if action:
+            payload["action"] = action
+        if state:
+            payload["state"] = state
+        return self.request("POST", "/auth/mfa/challenge", payload, bearer_token=access_token)
+
+    def exchange_mfa_code(self, code: str) -> Dict[str, Any]:
+        return self.request("POST", "/auth/mfa/exchange", {"code": code})
 
     def verify_mfa(self, mfa_token: str, code: str) -> Dict[str, Any]:
         return self.request("POST", "/auth/mfa/verify", {"mfa_token": mfa_token, "code": code})

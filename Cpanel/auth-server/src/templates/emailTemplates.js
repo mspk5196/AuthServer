@@ -49,6 +49,37 @@ const buildCommonPasswordEmail = ({ name, groupName, appNames = [], resetUrl, su
 `;
 };
 
+// 6-digit Security Verification OTP (2FA enable/disable, recovery email verification)
+const buildSecurityOtpEmail = ({ name, appName, purposeLabel, otp, supportEmail }) => `
+  <h2>Security Verification Code</h2>
+  <p>Hi ${name || 'there'},</p>
+  <p>Use the verification code below for <strong>${purposeLabel}</strong> on <strong>${appName || 'MSPK™ Auth'}</strong>:</p>
+  <p style="margin:20px 0;font-size:28px;font-weight:700;letter-spacing:6px;color:#111827;">${otp}</p>
+  <p>This code expires in 10 minutes. If you did not initiate this request, secure your account immediately.</p>
+  ${supportLine(supportEmail)}
+`;
+
+// Security alert (sent to both primary and verified recovery email)
+const buildSecurityAlertEmail = ({ name, appName, title, details, supportEmail }) => `
+  <h2>Security Alert: ${title}</h2>
+  <p>Hi ${name || 'there'},</p>
+  <p>${details}</p>
+  <p style="font-size:12px;color:#6b7280;">Account: <strong>${appName || 'MSPK™ Auth'}</strong> • Time: ${new Date().toUTCString()}</p>
+  <p>If you did not perform this action, please secure your account immediately.</p>
+  ${supportLine(supportEmail)}
+`;
+
+// Emergency account recovery link (sent to verified recovery email)
+const buildEmergencyRecoveryEmail = ({ name, groupName, recoveryUrl, supportEmail }) => `
+  <h2>Emergency Account Recovery</h2>
+  <p>Hi ${name || 'there'},</p>
+  <p>An emergency recovery request was initiated for your <strong>${groupName || 'MSPK™ Auth'}</strong> account.</p>
+  <p>Clicking the button below lets you set a new password and disable 2FA if you have lost access to your password, authenticator app, and backup codes:</p>
+  ${actionButton(recoveryUrl, 'Recover Account', '#dc2626')}
+  <p>This link expires in 15 minutes and is single-use. If you did not request this, ignore this email and review your account security immediately.</p>
+  ${supportLine(supportEmail)}
+`;
+
 // Change password link
 const buildChangePasswordLinkEmail = ({ appName, name, verificationUrl, supportEmail }) => `
   <h2>Change your password on ${appName}</h2>
@@ -209,6 +240,9 @@ module.exports = {
   buildWelcomeVerificationEmail,
   buildPasswordResetEmail,
   buildCommonPasswordEmail,
+  buildSecurityOtpEmail,
+  buildSecurityAlertEmail,
+  buildEmergencyRecoveryEmail,
   buildChangePasswordLinkEmail,
   buildPasswordChangedEmail,
   buildEmailVerificationEmail,

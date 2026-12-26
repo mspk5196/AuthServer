@@ -389,6 +389,7 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
                         label: 'Password & Security',
                         show: branding.sections.mfa !== false || branding.sections.active_sessions !== false,
                       },
+                      { id: 'mfa_challenge', label: '2FA Challenge', show: true },
                     ].filter((item) => item.show);
                     const activePreview = previewNav.some((n) => n.id === previewTab)
                       ? previewTab
@@ -507,6 +508,41 @@ export default function AccountCenterTab({ groupId, group, token, onRefresh }) {
                                 Log Out of All Apps
                               </button>
                             )}
+                          </div>
+                        )}
+
+                        {activePreview === 'mfa_challenge' && (
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between">
+                              <div className="font-bold text-xs">Two-Factor Verification</div>
+                              <span
+                                className="px-2 py-0.5 text-[10px] font-bold text-white rounded-full"
+                                style={{ background: branding.accent_color }}
+                              >
+                                Sample App
+                              </span>
+                            </div>
+                            <p className="text-[11px] opacity-70 m-0">
+                              Verify your identity to continue to Sample App (a***@example.com).
+                            </p>
+                            <div className="space-y-1.5">
+                              <label className="block text-[10px] font-semibold opacity-75">
+                                Authenticator or Backup Code
+                              </label>
+                              <div
+                                className="px-2.5 py-1.5 text-[11px] border border-slate-200 bg-white/80 text-slate-400"
+                                style={{ borderRadius: branding.border_radius }}
+                              >
+                                123456 or ABCD-1234
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="w-full px-3 py-1.5 text-[11px] font-semibold text-white"
+                              style={{ background: branding.primary_color, borderRadius: branding.border_radius }}
+                            >
+                              Verify &amp; Continue
+                            </button>
                           </div>
                         )}
                       </div>

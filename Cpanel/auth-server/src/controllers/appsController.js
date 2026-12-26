@@ -715,6 +715,23 @@ const updateApp = async (req, res) => {
       values.push(ttl);
     }
 
+    // Allowlisted redirect URLs for hosted 2FA callback
+    if (req.body.allowed_redirect_urls !== undefined) {
+      const rawUrls = Array.isArray(req.body.allowed_redirect_urls) ? req.body.allowed_redirect_urls : [];
+      const sanitizedUrls = [];
+      for (const u of rawUrls) {
+        if (typeof u !== 'string' || !u.trim()) continue;
+        try {
+          const parsed = new URL(u.trim());
+          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            sanitizedUrls.push(parsed.toString());
+          }
+        } catch (_) {}
+      }
+      updates.push(`allowed_redirect_urls = $${paramCount++}::jsonb`);
+      values.push(JSON.stringify([...new Set(sanitizedUrls)].slice(0, 30)));
+    }
+
     if (updates.length === 0) {
       return res.status(400).json({
         success: false,

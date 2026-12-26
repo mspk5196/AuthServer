@@ -18,6 +18,12 @@ const {
   ensureAppMembership,
   mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
+const {
+  hashCode,
+  issueSecurityOtp,
+  verifySecurityOtp,
+  sendSecurityAlert,
+} = require('../utils/securityOtpHelper');
 
 /**
  * Helper: authenticate an end-user Bearer token from Authorization header.
@@ -518,6 +524,10 @@ const getAccountCenterOverview = async (req, res) => {
       const gaRes = await pool.query(
         `SELECT id, group_id, email, email_verified, username, name,
                 google_linked, mfa_enabled, is_blocked, created_at, updated_at,
+                (password_hash IS NOT NULL AND password_hash <> '') AS has_password,
+                to_jsonb(group_accounts)->>'recovery_email' AS recovery_email,
+                COALESCE((to_jsonb(group_accounts)->>'recovery_email_verified')::boolean, false) AS recovery_email_verified,
+                to_jsonb(group_accounts)->>'recovery_email_pending' AS recovery_email_pending,
                 to_jsonb(group_accounts)->>'tokens_valid_after' AS tokens_valid_after
          FROM group_accounts WHERE id = $1`,
         [user.group_account_id]
@@ -761,7 +771,7 @@ const setupGroupAccountMFA = async (req, res) => {
       [user.group_account_id, encryptedPending]
     );
 
-    const issuer = groupMeta?.name || req.devApp?.app_name || 'MSPK Auth';
+    const issuer = groupMeta?.account_center_branding?.display_name || groupMeta?.name || req.devApp?.app_name || 'MSPK Auth';
     const otpauthUri = generateOtpAuthUri(issuer, user.email, secret);
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri);
     const existingAppMfa = await getExistingAppMFAApps(user.group_account_id);
@@ -794,13 +804,39 @@ const confirmGroupAccountMFA = async (req, res) => {
     const auth = await authenticateEndUser(req, res);
     if (!auth) return;
     const { user } = auth;
-    const { code } = req.body || {};
+    const { code, password, email_otp } = req.body || {};
 
     if (!user.group_account_id) {
       return res.status(400).json({ success: false, message: 'Unified group account required' });
     }
     if (!code) {
-      return res.status(400).json({ success: false, message: 'Verification code is required' });
+      return res.status(400).json({ success: false, message: 'Authenticator verification code is required' });
+    }
+
+    const gaRes = await pool.query(
+      `SELECT id, email, name, password_hash,
+              to_jsonb(group_accounts)->>'recovery_email' AS recovery_email,
+              COALESCE((to_jsonb(group_accounts)->>'recovery_email_verified')::boolean, false) AS recovery_email_verified
+       FROM group_accounts WHERE id = $1`,
+      [user.group_account_id]
+    );
+    const ga = gaRes.rows[0];
+    if (!ga) return res.status(404).json({ success: false, message: 'Group account not found' });
+
+    if (ga.password_hash) {
+      if (!password || !(await bcrypt.compare(String(password), ga.password_hash))) {
+        return res.status(401).json({ success: false, message: 'Current password is required and must be valid' });
+      }
+    }
+
+    const otpOk = await verifySecurityOtp({
+      groupAccountId: ga.id,
+      purpose: 'mfa_enable',
+      targetEmail: ga.email,
+      otp: email_otp,
+    });
+    if (!otpOk) {
+      return res.status(401).json({ success: false, message: 'Valid Email OTP is required to enable 2FA' });
     }
 
     const mRes = await pool.query(
@@ -849,6 +885,17 @@ const confirmGroupAccountMFA = async (req, res) => {
     ).catch(() => {});
     await mirrorGroupAccountToUsers(pool, user.group_account_id, { mfa_enabled: true });
 
+    const groupMetaAlert = await getGroupMeta(user.group_id).catch(() => null);
+    await sendSecurityAlert({
+      primaryEmail: ga.email,
+      recoveryEmail: ga.recovery_email,
+      recoveryEmailVerified: ga.recovery_email_verified,
+      name: ga.name,
+      appName: groupMetaAlert?.name || 'MSPK™ Auth',
+      title: 'Two-Factor Authentication Enabled',
+      details: 'Group-wide Two-Factor Authentication (2FA) was enabled on your account.',
+    });
+
     res.json({
       success: true,
       message: 'Group-wide 2FA enabled across all connected applications',
@@ -861,7 +908,7 @@ const confirmGroupAccountMFA = async (req, res) => {
 };
 
 /**
- * Disable shared group-level TOTP MFA.
+ * Disable shared group-level TOTP MFA (requires password if configured, Email OTP, and TOTP or Backup Code).
  * POST /:apiKey/account-center/security/mfa/disable
  */
 const disableGroupAccountMFA = async (req, res) => {
@@ -869,8 +916,51 @@ const disableGroupAccountMFA = async (req, res) => {
     const auth = await authenticateEndUser(req, res);
     if (!auth) return;
     const { user } = auth;
+    const { password, email_otp, code } = req.body || {};
     if (!user.group_account_id) {
       return res.status(400).json({ success: false, message: 'Unified group account required' });
+    }
+
+    const groupMeta = await getGroupMeta(user.group_id).catch(() => null);
+    if (groupMeta?.mfa_policy === 'enforced') {
+      return res.status(400).json({
+        success: false,
+        message: 'Two-factor authentication is enforced by this group and cannot be disabled.',
+      });
+    }
+
+    const gaRes = await pool.query(
+      `SELECT id, email, name, password_hash,
+              to_jsonb(group_accounts)->>'recovery_email' AS recovery_email,
+              COALESCE((to_jsonb(group_accounts)->>'recovery_email_verified')::boolean, false) AS recovery_email_verified
+       FROM group_accounts WHERE id = $1`,
+      [user.group_account_id]
+    );
+    const ga = gaRes.rows[0];
+    if (!ga) return res.status(404).json({ success: false, message: 'Group account not found' });
+
+    if (ga.password_hash) {
+      if (!password || !(await bcrypt.compare(String(password), ga.password_hash))) {
+        return res.status(401).json({ success: false, message: 'Current password is required and must be valid' });
+      }
+    }
+
+    const otpOk = await verifySecurityOtp({
+      groupAccountId: ga.id,
+      purpose: 'mfa_disable',
+      targetEmail: ga.email,
+      otp: email_otp,
+    });
+    if (!otpOk) {
+      return res.status(401).json({ success: false, message: 'Valid Email OTP is required to disable 2FA' });
+    }
+
+    const mfaRes = await verifyUserMFA(user.id, code);
+    if (!mfaRes.valid) {
+      return res.status(401).json({
+        success: false,
+        message: 'A valid authenticator code or recovery backup code is required to disable 2FA',
+      });
     }
 
     await pool.query(
@@ -885,6 +975,16 @@ const disableGroupAccountMFA = async (req, res) => {
     );
     await mirrorGroupAccountToUsers(pool, user.group_account_id, { mfa_enabled: false });
 
+    await sendSecurityAlert({
+      primaryEmail: ga.email,
+      recoveryEmail: ga.recovery_email,
+      recoveryEmailVerified: ga.recovery_email_verified,
+      name: ga.name,
+      appName: groupMeta?.name || 'MSPK™ Auth',
+      title: 'Two-Factor Authentication Disabled',
+      details: 'Group-wide Two-Factor Authentication (2FA) was disabled on your account.',
+    });
+
     res.json({
       success: true,
       message: 'Group-wide 2FA disabled across all connected applications',
@@ -892,6 +992,280 @@ const disableGroupAccountMFA = async (req, res) => {
   } catch (err) {
     console.error('disableGroupAccountMFA error:', err);
     res.status(500).json({ success: false, message: 'Failed to disable group MFA' });
+  }
+};
+
+/**
+ * Send a 6-digit Email OTP for sensitive Account Center actions.
+ * POST /account-center/me/security/otp
+ */
+const sendAccountCenterSecurityOtp = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    const { purpose } = req.body || {};
+
+    const allowedPurposes = new Set([
+      'mfa_enable',
+      'mfa_disable',
+      'mfa_backup_regen',
+      'recovery_email_primary',
+    ]);
+    if (!allowedPurposes.has(purpose)) {
+      return res.status(400).json({ success: false, message: 'Invalid security OTP purpose' });
+    }
+
+    const groupMeta = user.group_id ? await getGroupMeta(user.group_id).catch(() => null) : null;
+    const result = await issueSecurityOtp({
+      groupAccountId: user.group_account_id || null,
+      userId: user.id,
+      purpose,
+      targetEmail: user.email,
+      name: user.name,
+      appName: groupMeta?.name || user.app_name || 'MSPK™ Auth',
+    });
+
+    res.json({
+      success: true,
+      message: `Verification code sent to ${result.sentTo}`,
+      data: result,
+    });
+  } catch (err) {
+    console.error('sendAccountCenterSecurityOtp error:', err);
+    res.status(500).json({ success: false, message: 'Failed to send verification code' });
+  }
+};
+
+/**
+ * Regenerate group-wide 2FA backup codes (requires password if set, Email OTP, and current TOTP).
+ * POST /account-center/me/security/mfa/backup-codes/regenerate
+ */
+const regenerateGroupBackupCodes = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    const { password, email_otp, code } = req.body || {};
+
+    if (!user.group_account_id) {
+      return res.status(400).json({ success: false, message: 'Unified group account required' });
+    }
+
+    const gaRes = await pool.query(
+      `SELECT id, email, name, password_hash,
+              to_jsonb(group_accounts)->>'recovery_email' AS recovery_email,
+              COALESCE((to_jsonb(group_accounts)->>'recovery_email_verified')::boolean, false) AS recovery_email_verified
+       FROM group_accounts WHERE id = $1`,
+      [user.group_account_id]
+    );
+    const ga = gaRes.rows[0];
+    if (!ga) return res.status(404).json({ success: false, message: 'Group account not found' });
+
+    if (ga.password_hash) {
+      if (!password || !(await bcrypt.compare(String(password), ga.password_hash))) {
+        return res.status(401).json({ success: false, message: 'Current password is required and must be valid' });
+      }
+    }
+
+    const otpOk = await verifySecurityOtp({
+      groupAccountId: ga.id,
+      purpose: 'mfa_backup_regen',
+      targetEmail: ga.email,
+      otp: email_otp,
+    });
+    if (!otpOk) {
+      return res.status(401).json({ success: false, message: 'Valid Email OTP is required' });
+    }
+
+    const mfaRes = await verifyUserMFA(user.id, code);
+    if (!mfaRes.valid) {
+      return res.status(401).json({ success: false, message: mfaRes.message || 'Invalid authenticator code' });
+    }
+
+    const { plainCodes, hashedRecords } = await generateBackupCodes(8);
+    await pool.query(
+      `UPDATE group_account_mfa SET backup_codes = $1::jsonb, updated_at = NOW() WHERE group_account_id = $2`,
+      [JSON.stringify(hashedRecords), ga.id]
+    );
+
+    const groupMeta = await getGroupMeta(user.group_id).catch(() => null);
+    await sendSecurityAlert({
+      primaryEmail: ga.email,
+      recoveryEmail: ga.recovery_email,
+      recoveryEmailVerified: ga.recovery_email_verified,
+      name: ga.name,
+      appName: groupMeta?.name || 'MSPK™ Auth',
+      title: '2FA Backup Codes Regenerated',
+      details: 'New Two-Factor Authentication recovery backup codes were generated for your account.',
+    });
+
+    res.json({
+      success: true,
+      message: 'Backup codes regenerated successfully',
+      data: { backup_codes: plainCodes },
+    });
+  } catch (err) {
+    console.error('regenerateGroupBackupCodes error:', err);
+    res.status(500).json({ success: false, message: 'Failed to regenerate backup codes' });
+  }
+};
+
+/**
+ * Step 1 of adding/changing recovery email: verify primary email OTP and send OTP to new recovery email.
+ * POST /account-center/me/security/recovery-email/initiate
+ */
+const initiateRecoveryEmail = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    const { recovery_email, primary_otp } = req.body || {};
+
+    if (!user.group_account_id) {
+      return res.status(400).json({ success: false, message: 'Unified group account required' });
+    }
+
+    const normalizedRecovery = typeof recovery_email === 'string' ? recovery_email.trim().toLowerCase() : '';
+    if (!normalizedRecovery || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedRecovery)) {
+      return res.status(400).json({ success: false, message: 'Valid recovery email address is required' });
+    }
+    if (normalizedRecovery === String(user.email).trim().toLowerCase()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Recovery email must be different from your primary email',
+      });
+    }
+
+    const primaryOk = await verifySecurityOtp({
+      groupAccountId: user.group_account_id,
+      purpose: 'recovery_email_primary',
+      targetEmail: user.email,
+      otp: primary_otp,
+    });
+    if (!primaryOk) {
+      return res.status(401).json({
+        success: false,
+        message: 'Valid primary Email OTP is required before setting a recovery email',
+      });
+    }
+
+    await pool.query(
+      'UPDATE group_accounts SET recovery_email_pending = $1, updated_at = NOW() WHERE id = $2',
+      [normalizedRecovery, user.group_account_id]
+    );
+
+    const groupMeta = await getGroupMeta(user.group_id).catch(() => null);
+    const result = await issueSecurityOtp({
+      groupAccountId: user.group_account_id,
+      userId: user.id,
+      purpose: 'recovery_email_target',
+      targetEmail: normalizedRecovery,
+      name: user.name,
+      appName: groupMeta?.name || 'MSPK™ Auth',
+    });
+
+    res.json({
+      success: true,
+      message: `Verification code sent to new recovery email (${result.sentTo})`,
+      data: { recovery_email_pending: normalizedRecovery },
+    });
+  } catch (err) {
+    console.error('initiateRecoveryEmail error:', err);
+    res.status(500).json({ success: false, message: 'Failed to initiate recovery email verification' });
+  }
+};
+
+/**
+ * Step 2: verify OTP sent to recovery_email_pending and activate recovery_email.
+ * POST /account-center/me/security/recovery-email/verify-target
+ */
+const verifyRecoveryEmailTarget = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    const { otp } = req.body || {};
+
+    if (!user.group_account_id) {
+      return res.status(400).json({ success: false, message: 'Unified group account required' });
+    }
+
+    const gaRes = await pool.query(
+      'SELECT id, email, name, recovery_email_pending FROM group_accounts WHERE id = $1',
+      [user.group_account_id]
+    );
+    const ga = gaRes.rows[0];
+    if (!ga?.recovery_email_pending) {
+      return res.status(400).json({ success: false, message: 'No pending recovery email verification found' });
+    }
+
+    const targetOk = await verifySecurityOtp({
+      groupAccountId: ga.id,
+      purpose: 'recovery_email_target',
+      targetEmail: ga.recovery_email_pending,
+      otp,
+    });
+    if (!targetOk) {
+      return res.status(401).json({ success: false, message: 'Invalid or expired recovery email OTP' });
+    }
+
+    await pool.query(
+      `UPDATE group_accounts
+       SET recovery_email = $1,
+           recovery_email_verified = true,
+           recovery_email_pending = NULL,
+           updated_at = NOW()
+       WHERE id = $2`,
+      [ga.recovery_email_pending, ga.id]
+    );
+
+    const groupMeta = await getGroupMeta(user.group_id).catch(() => null);
+    await sendSecurityAlert({
+      primaryEmail: ga.email,
+      recoveryEmail: ga.recovery_email_pending,
+      recoveryEmailVerified: true,
+      name: ga.name,
+      appName: groupMeta?.name || 'MSPK™ Auth',
+      title: 'Recovery Email Verified',
+      details: `${ga.recovery_email_pending} is now verified as the recovery email for your account.`,
+    });
+
+    res.json({
+      success: true,
+      message: 'Recovery email verified and activated',
+      data: { recovery_email: ga.recovery_email_pending },
+    });
+  } catch (err) {
+    console.error('verifyRecoveryEmailTarget error:', err);
+    res.status(500).json({ success: false, message: 'Failed to verify recovery email' });
+  }
+};
+
+/**
+ * Remove verified recovery email.
+ * DELETE /account-center/me/security/recovery-email
+ */
+const removeRecoveryEmail = async (req, res) => {
+  try {
+    const auth = await authenticateEndUser(req, res);
+    if (!auth) return;
+    const { user } = auth;
+    if (!user.group_account_id) {
+      return res.status(400).json({ success: false, message: 'Unified group account required' });
+    }
+
+    await pool.query(
+      `UPDATE group_accounts
+       SET recovery_email = NULL, recovery_email_verified = false, recovery_email_pending = NULL, updated_at = NOW()
+       WHERE id = $1`,
+      [user.group_account_id]
+    );
+
+    res.json({ success: true, message: 'Recovery email removed' });
+  } catch (err) {
+    console.error('removeRecoveryEmail error:', err);
+    res.status(500).json({ success: false, message: 'Failed to remove recovery email' });
   }
 };
 
@@ -1088,12 +1462,33 @@ const changeAccountCenterPassword = async (req, res) => {
 
     const newHash = await bcrypt.hash(String(new_password).trim(), await bcrypt.genSalt(10));
 
+    const gaRes = await pool.query(
+      `SELECT id, group_id, email, name,
+              to_jsonb(group_accounts)->>'recovery_email' AS recovery_email,
+              COALESCE((to_jsonb(group_accounts)->>'recovery_email_verified')::boolean, false) AS recovery_email_verified
+       FROM group_accounts WHERE id = $1`,
+      [user.group_account_id]
+    );
+    const gaRow = gaRes.rows[0];
+
     if (user.group_account_id) {
       await pool.query(
         'UPDATE group_accounts SET password_hash = $1, updated_at = NOW() WHERE id = $2',
         [newHash, user.group_account_id]
       );
       await mirrorGroupAccountToUsers(pool, user.group_account_id, { password_hash: newHash });
+      if (gaRow) {
+        const gMeta = await getGroupMeta(gaRow.group_id).catch(() => null);
+        await sendSecurityAlert({
+          primaryEmail: gaRow.email,
+          recoveryEmail: gaRow.recovery_email,
+          recoveryEmailVerified: gaRow.recovery_email_verified,
+          name: gaRow.name,
+          appName: gMeta?.name || 'MSPK™ Auth',
+          title: 'Password Changed',
+          details: 'Your unified group account password was changed from Account Center.',
+        });
+      }
     } else {
       await pool.query(
         'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2',
@@ -1454,4 +1849,9 @@ module.exports = {
   setupGroupAccountMFA,
   confirmGroupAccountMFA,
   disableGroupAccountMFA,
+  sendAccountCenterSecurityOtp,
+  regenerateGroupBackupCodes,
+  initiateRecoveryEmail,
+  verifyRecoveryEmailTarget,
+  removeRecoveryEmail,
 };

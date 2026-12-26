@@ -14,6 +14,11 @@ const {
   ensureAppMembership,
   mirrorGroupAccountToUsers,
 } = require('../utils/groupAccountHelper');
+const {
+  isAllowedRedirectUri,
+  buildHostedMfaRedirectUrl,
+  hashCode,
+} = require('../utils/securityOtpHelper');
 
 /**
  * Returns true if the unified group_account has revoked sessions after token iat.
@@ -1005,7 +1010,7 @@ const issueUserLoginSession = async (user, app, req, loginMethod = 'email') => {
 
 const loginUser = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, redirect_uri, state } = req.body;
 
     const app = req.devApp;
 
@@ -1015,6 +1020,15 @@ const loginUser = async (req, res) => {
         success: false,
         error: 'Validation error',
         message: 'Email and password are required'
+      });
+    }
+
+    const loginGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (redirect_uri && !isAllowedRedirectUri(redirect_uri, app, loginGroupMeta)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid redirect_uri',
+        message: 'redirect_uri is not in this application\'s allowed_redirect_urls'
       });
     }
 
@@ -1028,7 +1042,6 @@ const loginUser = async (req, res) => {
     }
 
     // Unified Group Account (Meta-style) login path
-    const loginGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
     let user;
     if (isUnifiedGroup(loginGroupMeta)) {
       const identifier = email.trim().toLowerCase();
@@ -1212,12 +1225,21 @@ const loginUser = async (req, res) => {
       });
     }
 
-    // Check MFA Policy for App
+    // Check MFA Policy for App (mandatory at login when configured or enforced)
     const mfaPolicy = app.mfa_policy || 'optional';
     if (mfaPolicy !== 'disabled') {
       if (user.mfa_enabled) {
         const mfaToken = jwt.sign(
-          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_challenge' },
+          {
+            userId: user.id,
+            appId: app.id,
+            email: user.email,
+            purpose: 'mfa_challenge',
+            flow: 'login',
+            mode: 'verify',
+            redirect_uri: redirect_uri || null,
+            state: state || null,
+          },
           process.env.JWT_SECRET,
           { expiresIn: '5m' }
         );
@@ -1225,12 +1247,22 @@ const loginUser = async (req, res) => {
           success: true,
           mfa_required: true,
           mfa_token: mfaToken,
+          mfa_redirect_url: buildHostedMfaRedirectUrl(mfaToken),
           methods: ['totp', 'backup_code'],
           message: 'Two-factor authentication required'
         });
       } else if (mfaPolicy === 'enforced') {
         const mfaToken = jwt.sign(
-          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_onboarding' },
+          {
+            userId: user.id,
+            appId: app.id,
+            email: user.email,
+            purpose: 'mfa_onboarding',
+            flow: 'login',
+            mode: 'setup',
+            redirect_uri: redirect_uri || null,
+            state: state || null,
+          },
           process.env.JWT_SECRET,
           { expiresIn: '15m' }
         );
@@ -1238,6 +1270,7 @@ const loginUser = async (req, res) => {
           success: true,
           mfa_setup_required: true,
           mfa_token: mfaToken,
+          mfa_redirect_url: buildHostedMfaRedirectUrl(mfaToken),
           message: 'Two-factor authentication setup is required for this application'
         });
       }
@@ -2815,8 +2848,17 @@ const verifyDeleteEmail = async (req, res) => {
  */
 const googleAuth = async (req, res) => {
   try {
-    const { id_token, access_token } = req.body;
+    const { id_token, access_token, redirect_uri, state } = req.body;
     const app = req.devApp;
+
+    const googleGroupMetaCheck = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    if (redirect_uri && !isAllowedRedirectUri(redirect_uri, app, googleGroupMetaCheck)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid redirect_uri',
+        message: 'redirect_uri is not in this application\'s allowed_redirect_urls'
+      });
+    }
 
     // Validation
     if (!id_token) {
@@ -3033,7 +3075,16 @@ const googleAuth = async (req, res) => {
     if (googleMfaPolicy !== 'disabled') {
       if (user.mfa_enabled) {
         const mfaToken = jwt.sign(
-          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_challenge' },
+          {
+            userId: user.id,
+            appId: app.id,
+            email: user.email,
+            purpose: 'mfa_challenge',
+            flow: 'login',
+            mode: 'verify',
+            redirect_uri: redirect_uri || null,
+            state: state || null,
+          },
           process.env.JWT_SECRET,
           { expiresIn: '5m' }
         );
@@ -3041,12 +3092,22 @@ const googleAuth = async (req, res) => {
           success: true,
           mfa_required: true,
           mfa_token: mfaToken,
+          mfa_redirect_url: buildHostedMfaRedirectUrl(mfaToken),
           methods: ['totp', 'backup_code'],
           message: 'Two-factor authentication required'
         });
       } else if (googleMfaPolicy === 'enforced') {
         const mfaToken = jwt.sign(
-          { userId: user.id, appId: app.id, email: user.email, purpose: 'mfa_onboarding' },
+          {
+            userId: user.id,
+            appId: app.id,
+            email: user.email,
+            purpose: 'mfa_onboarding',
+            flow: 'login',
+            mode: 'setup',
+            redirect_uri: redirect_uri || null,
+            state: state || null,
+          },
           process.env.JWT_SECRET,
           { expiresIn: '15m' }
         );
@@ -3054,6 +3115,7 @@ const googleAuth = async (req, res) => {
           success: true,
           mfa_setup_required: true,
           mfa_token: mfaToken,
+          mfa_redirect_url: buildHostedMfaRedirectUrl(mfaToken),
           message: 'Two-factor authentication setup is required for this application'
         });
       }
@@ -4879,9 +4941,12 @@ const setupMFAOnboarding = async (req, res) => {
     if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
     const user = userRes.rows[0];
 
+    const appGroupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+    const issuerName = appGroupMeta?.account_center_branding?.display_name || appGroupMeta?.name || app.app_name || 'MSPK Apps';
+
     const secretBase32 = generateSecret(20);
     const encryptedSecret = mfaEncryptAES(secretBase32);
-    const otpAuthUri = generateOtpAuthUri(app.app_name || 'MSPK Apps', user.email, secretBase32);
+    const otpAuthUri = generateOtpAuthUri(issuerName, user.email, secretBase32);
     const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
 
     // Store in pending_secret
@@ -5087,9 +5152,12 @@ const setupUserMFA = async (req, res) => {
     if (userRes.rows.length === 0) return res.status(404).json({ success: false, message: 'User not found' });
     const user = userRes.rows[0];
 
+    const appGroupMeta = req.devApp.group_id ? await getGroupMeta(req.devApp.group_id).catch(() => null) : null;
+    const issuerName = appGroupMeta?.account_center_branding?.display_name || appGroupMeta?.name || req.devApp.app_name || 'MSPK Apps';
+
     const secretBase32 = generateSecret(20);
     const encryptedSecret = mfaEncryptAES(secretBase32);
-    const otpAuthUri = generateOtpAuthUri(req.devApp.app_name || 'MSPK Apps', user.email, secretBase32);
+    const otpAuthUri = generateOtpAuthUri(issuerName, user.email, secretBase32);
     const qrCodeDataUrl = await QRCode.toDataURL(otpAuthUri);
 
     await pool.query(`
@@ -5287,7 +5355,162 @@ const disableUserMFA = async (req, res) => {
   }
 };
 
+/**
+ * Create an on-demand Step-Up 2FA challenge anywhere in a developer's app (e.g. payments, deletions).
+ * POST /:apiKey/auth/mfa/challenge
+ * Headers: Bearer <user_token>
+ * Body: { redirect_uri, action, state, require_setup }
+ */
+const createMfaStepUpChallenge = async (req, res) => {
+  try {
+    const token = extractUserToken(req);
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Access token is required' });
+    }
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (decoded.appId !== req.devApp.id) {
+      return res.status(403).json({ success: false, message: 'Token app mismatch' });
+    }
+
+    const app = req.devApp;
+    const { redirect_uri, action = null, state = null, require_setup = false } = req.body || {};
+    const groupMeta = app.group_id ? await getGroupMeta(app.group_id).catch(() => null) : null;
+
+    if (redirect_uri && !isAllowedRedirectUri(redirect_uri, app, groupMeta)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid redirect_uri',
+        message: 'redirect_uri is not in this application\'s allowed_redirect_urls',
+      });
+    }
+
+    const userRes = await pool.query('SELECT id, email, mfa_enabled, is_blocked FROM users WHERE id = $1 AND app_id = $2', [
+      decoded.userId,
+      app.id,
+    ]);
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    const user = userRes.rows[0];
+    if (user.is_blocked) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
+
+    const hasMfa = await isUserMFAEnabled(user.id);
+    if (!hasMfa && !require_setup) {
+      return res.json({
+        success: true,
+        mfa_required: false,
+        mfa_configured: false,
+        message: 'Two-factor authentication is not configured for this user',
+      });
+    }
+
+    const mode = hasMfa ? 'verify' : 'setup';
+    const purpose = hasMfa ? 'mfa_challenge' : 'mfa_onboarding';
+    const mfaToken = jwt.sign(
+      {
+        userId: user.id,
+        appId: app.id,
+        email: user.email,
+        purpose,
+        flow: 'step_up',
+        mode,
+        action: action ? String(action).slice(0, 100) : null,
+        redirect_uri: redirect_uri || null,
+        state: state || null,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: mode === 'setup' ? '15m' : '5m' }
+    );
+
+    return res.json({
+      success: true,
+      mfa_required: true,
+      mfa_setup_required: !hasMfa,
+      mfa_configured: hasMfa,
+      mfa_token: mfaToken,
+      mfa_redirect_url: buildHostedMfaRedirectUrl(mfaToken),
+      methods: ['totp', 'backup_code'],
+    });
+  } catch (error) {
+    console.error('createMfaStepUpChallenge error:', error);
+    res.status(500).json({ success: false, message: 'Failed to create MFA challenge' });
+  }
+};
+
+/**
+ * Exchange a single-use hosted MFA authorization code for login tokens or step-up proof.
+ * POST /:apiKey/auth/mfa/exchange
+ * Body: { code }
+ */
+const exchangeMfaCode = async (req, res) => {
+  try {
+    const app = req.devApp;
+    const { code } = req.body || {};
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ success: false, message: 'code is required' });
+    }
+
+    const codeHash = hashCode(code.trim());
+    const codeRes = await pool.query(
+      `UPDATE mfa_auth_codes
+       SET used = true
+       WHERE code_hash = $1 AND app_id = $2 AND used = false AND expires_at > NOW()
+       RETURNING id, user_id, purpose, action`,
+      [codeHash, app.id]
+    );
+
+    if (codeRes.rows.length === 0) {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid, expired, or already used MFA code',
+      });
+    }
+
+    const row = codeRes.rows[0];
+    const userRes = await pool.query('SELECT * FROM users WHERE id = $1 AND app_id = $2', [row.user_id, app.id]);
+    if (userRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+    const user = userRes.rows[0];
+    if (user.is_blocked) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
+
+    if (row.purpose === 'step_up') {
+      return res.json({
+        success: true,
+        message: 'Step-up 2FA verified',
+        data: {
+          purpose: 'step_up',
+          verified: true,
+          action: row.action || null,
+          user_id: user.id,
+          verified_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    const sessionData = await issueUserLoginSession(user, app, req, 'mfa_redirect');
+    return res.json({
+      success: true,
+      message: 'MFA login successful',
+      data: {
+        purpose: 'login',
+        ...sessionData,
+      },
+    });
+  } catch (error) {
+    console.error('exchangeMfaCode error:', error);
+    res.status(500).json({ success: false, message: 'Failed to exchange MFA code' });
+  }
+};
+
 module.exports = {
+  createMfaStepUpChallenge,
+  exchangeMfaCode,
+  issueUserLoginSession,
   disableUserMFA,
   regenerateUserBackupCodes,
   confirmUserMFA,

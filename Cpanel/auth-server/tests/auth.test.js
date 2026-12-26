@@ -1186,6 +1186,12 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
       if (sql.includes('FROM app_groups ag')) {
         return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account' }] };
       }
+      if (sql.includes('FROM group_accounts WHERE id = $1')) {
+        return { rows: [{ id: 'ga-1', email: 'mfa@example.com', name: 'MFA User', password_hash: null }] };
+      }
+      if (sql.includes('UPDATE account_security_otps')) {
+        return { rows: [{ id: 'otp-1' }] };
+      }
       if (sql.includes('INSERT INTO group_account_mfa')) {
         savedPending = params[1];
         return { rows: [] };
@@ -1209,7 +1215,7 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     await accountCenter.confirmGroupAccountMFA(
       {
         headers: { authorization: `Bearer ${token}` },
-        body: { code: generateTOTP(setupRes.body.data.secret) },
+        body: { code: generateTOTP(setupRes.body.data.secret), email_otp: '123456' },
       },
       confirmRes
     );
@@ -1218,5 +1224,269 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(confirmRes.body.data.backup_codes.length, 8);
     assert.ok(savedBackupCodesJson, 'Expected non-null backup_codes JSON');
     assert.equal(JSON.parse(savedBackupCodesJson).length, 8);
+  });
+
+  it('rejects unallowlisted redirect_uri in loginUser and createMfaStepUpChallenge, and completes hosted MFA + single-use exchange', async () => {
+    const bcrypt = require('bcryptjs');
+    const jwt = require('jsonwebtoken');
+    const publicApi = require('../src/controllers/publicApiController');
+    const hostedMfa = require('../src/controllers/hostedMfaController');
+    const { generateSecret, generateTOTP } = require('../src/utils/totp');
+    const { mfaEncryptAES } = require('../src/utils/decryptAES');
+    const { hashCode } = require('../src/utils/securityOtpHelper');
+
+    const secret = generateSecret();
+    const encrypted = mfaEncryptAES(secret);
+    const pwHash = await bcrypt.hash('SecretPass123!', 4);
+    let storedAuthCodeRow = null;
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('FROM dev_apps')) {
+        return {
+          rows: [{
+            id: 'app-1',
+            api_key: 'ak_123',
+            app_name: 'Sample App',
+            group_id: 'grp-1',
+            allow_email_signin: true,
+            mfa_policy: 'optional',
+            allowed_redirect_urls: ['https://app.example.com/auth/mfa/callback'],
+          }],
+        };
+      }
+      if (sql.includes('FROM app_groups') && sql.includes('WHERE id = $1')) {
+        return {
+          rows: [{
+            id: 'grp-1',
+            name: 'MSPK Apps',
+            account_mode: 'per_app',
+            account_center_branding: { display_name: 'MSPK Apps' },
+          }],
+        };
+      }
+      if (sql.includes('FROM users u') && sql.includes('LEFT JOIN app_groups ag')) {
+        return { rows: [{ group_account_id: null, account_mode: 'per_app', group_mfa_enabled: false }] };
+      }
+      if (sql.includes('FROM users WHERE')) {
+        return {
+          rows: [{
+            id: 'u-1',
+            app_id: 'app-1',
+            email: 'hosted@example.com',
+            name: 'Hosted User',
+            password_hash: pwHash,
+            mfa_enabled: true,
+            email_verified: true,
+            is_blocked: false,
+          }],
+        };
+      }
+      if (sql.includes('FROM user_mfa WHERE user_id = $1')) {
+        return { rows: [{ mfa_enabled: true, secret_encrypted: encrypted, backup_codes: [] }] };
+      }
+      if (sql.includes('INSERT INTO mfa_auth_codes')) {
+        storedAuthCodeRow = {
+          id: 'code-1',
+          user_id: params[0],
+          app_id: params[1],
+          purpose: params[2],
+          action: params[3],
+          code_hash: params[4],
+          used: false,
+        };
+        return { rows: [] };
+      }
+      if (sql.includes('UPDATE mfa_auth_codes') && sql.includes('SET used = true')) {
+        if (storedAuthCodeRow && !storedAuthCodeRow.used && storedAuthCodeRow.code_hash === params[0]) {
+          storedAuthCodeRow.used = true;
+          return { rows: [storedAuthCodeRow] };
+        }
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    const appObj = {
+      id: 'app-1',
+      api_key: 'ak_123',
+      app_name: 'Sample App',
+      group_id: 'grp-1',
+      allow_email_signin: true,
+      mfa_policy: 'optional',
+      allowed_redirect_urls: ['https://app.example.com/auth/mfa/callback'],
+    };
+
+    // 1. Reject open redirect
+    const badLoginRes = createMockRes();
+    await publicApi.loginUser(
+      {
+        devApp: appObj,
+        headers: {},
+        body: { email: 'hosted@example.com', password: 'SecretPass123!', redirect_uri: 'https://evil.example.com/steal' },
+      },
+      badLoginRes
+    );
+    assert.equal(badLoginRes.statusCode, 400);
+    assert.equal(badLoginRes.body.error, 'Invalid redirect_uri');
+
+    // 2. Allowlisted redirect_uri returns mfa_redirect_url
+    const goodLoginRes = createMockRes();
+    await publicApi.loginUser(
+      {
+        devApp: appObj,
+        headers: {},
+        body: {
+          email: 'hosted@example.com',
+          password: 'SecretPass123!',
+          redirect_uri: 'https://app.example.com/auth/mfa/callback',
+          state: 'st-xyz',
+        },
+      },
+      goodLoginRes
+    );
+    assert.equal(goodLoginRes.statusCode, 200);
+    assert.equal(goodLoginRes.body.mfa_required, true);
+    assert.ok(goodLoginRes.body.mfa_redirect_url.includes('/mfa?challenge='));
+
+    const challengeUrl = new URL(goodLoginRes.body.mfa_redirect_url);
+    const challengeToken = challengeUrl.searchParams.get('challenge');
+
+    // 3. Hosted MFA verify returns callback redirect_url with ?code=...&state=st-xyz
+    const verifyRes = createMockRes();
+    await hostedMfa.verifyHostedMfaChallenge(
+      { headers: {}, body: { mfa_token: challengeToken, code: generateTOTP(secret) } },
+      verifyRes
+    );
+    assert.equal(verifyRes.statusCode, 200);
+    const cbUrl = new URL(verifyRes.body.data.redirect_url);
+    assert.equal(cbUrl.searchParams.get('state'), 'st-xyz');
+    const code = cbUrl.searchParams.get('code');
+    assert.ok(code);
+    assert.equal(storedAuthCodeRow.code_hash, hashCode(code));
+
+    // 4. First exchange succeeds and issues tokens
+    const exRes1 = createMockRes();
+    await publicApi.exchangeMfaCode({ devApp: appObj, headers: {}, body: { code } }, exRes1);
+    assert.equal(exRes1.statusCode, 200);
+    assert.ok(exRes1.body.data.access_token);
+
+    // 5. Replay exchange fails (single-use)
+    const exRes2 = createMockRes();
+    await publicApi.exchangeMfaCode({ devApp: appObj, headers: {}, body: { code } }, exRes2);
+    assert.equal(exRes2.statusCode, 401);
+
+    // 6. Step-up challenge rejects open redirect & succeeds for allowlisted redirect
+    const userJwt = jwt.sign({ userId: 'u-1', appId: 'app-1', email: 'hosted@example.com' }, process.env.JWT_SECRET, { expiresIn: '15m' });
+    const badStepRes = createMockRes();
+    await publicApi.createMfaStepUpChallenge(
+      { devApp: appObj, headers: { authorization: `Bearer ${userJwt}` }, body: { redirect_uri: 'https://evil.example.com/cb' } },
+      badStepRes
+    );
+    assert.equal(badStepRes.statusCode, 400);
+  });
+
+  it('hardens disableGroupAccountMFA with password + Email OTP + 2FA code and completes emergency recovery via recovery email', async () => {
+    const bcrypt = require('bcryptjs');
+    const jwt = require('jsonwebtoken');
+    const accountCenter = require('../src/controllers/accountCenterController');
+    const hostedMfa = require('../src/controllers/hostedMfaController');
+    const { hashCode } = require('../src/utils/securityOtpHelper');
+    const { generateSecret, generateTOTP } = require('../src/utils/totp');
+    const { mfaEncryptAES } = require('../src/utils/decryptAES');
+
+    const secret = generateSecret();
+    const encrypted = mfaEncryptAES(secret);
+    const pwHash = await bcrypt.hash('OldPass123!', 4);
+    let currentHash = pwHash;
+    let mfaEnabled = true;
+    let activeOtps = new Map();
+
+    const userJwt = jwt.sign(
+      { userId: 'u-1', appId: 'app-1', email: 'user@example.com', groupAccountId: 'ga-1', sessionScope: 'account_center' },
+      process.env.JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+
+    mockPool.query = async (sql, params) => {
+      if (sql.includes('FROM users u') && sql.includes('LEFT JOIN app_groups ag')) {
+        return { rows: [{ group_account_id: 'ga-1', account_mode: 'unified_account', group_mfa_enabled: mfaEnabled }] };
+      }
+      if (sql.includes('FROM users u') && sql.includes('da.group_id')) {
+        return { rows: [{ id: 'u-1', app_id: 'app-1', group_id: 'grp-1', group_account_id: 'ga-1', email: 'user@example.com', is_blocked: false }] };
+      }
+      if (sql.includes('FROM app_groups') && sql.includes('WHERE id = $1')) {
+        return { rows: [{ id: 'grp-1', name: 'MSPK Apps', account_mode: 'unified_account', mfa_policy: 'optional' }] };
+      }
+      if (sql.includes('FROM group_accounts WHERE id = $1')) {
+        return {
+          rows: [{
+            id: 'ga-1',
+            email: 'user@example.com',
+            name: 'User',
+            password_hash: currentHash,
+            recovery_email: 'backup@example.com',
+            recovery_email_verified: true,
+          }],
+        };
+      }
+      if (sql.includes('INSERT INTO account_security_otps')) {
+        activeOtps.set(params[2], params[4]);
+        return { rows: [] };
+      }
+      if (sql.includes('UPDATE account_security_otps') && sql.includes('RETURNING id')) {
+        if (activeOtps.get(params[0]) === params[2]) {
+          activeOtps.delete(params[0]);
+          return { rows: [{ id: 'otp-1' }] };
+        }
+        return { rows: [] };
+      }
+      if (sql.includes('FROM group_account_mfa WHERE group_account_id = $1')) {
+        return { rows: [{ mfa_enabled: mfaEnabled, secret_encrypted: encrypted, backup_codes: [] }] };
+      }
+      if (sql.includes('UPDATE group_account_mfa') && sql.includes('mfa_enabled = false')) {
+        mfaEnabled = false;
+        return { rows: [] };
+      }
+      if (sql.includes('UPDATE group_accounts') && sql.includes('SET password_hash = $1')) {
+        currentHash = params[0];
+        mfaEnabled = false;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    };
+
+    // Disable 2FA fails without Email OTP
+    const badDisable = createMockRes();
+    await accountCenter.disableGroupAccountMFA(
+      { headers: { authorization: `Bearer ${userJwt}` }, body: { password: 'OldPass123!', email_otp: '000000', code: generateTOTP(secret) } },
+      badDisable
+    );
+    assert.equal(badDisable.statusCode, 401);
+
+    // Disable 2FA succeeds with valid password + Email OTP + TOTP
+    activeOtps.set('mfa_disable', hashCode('654321'));
+    const okDisable = createMockRes();
+    await accountCenter.disableGroupAccountMFA(
+      { headers: { authorization: `Bearer ${userJwt}` }, body: { password: 'OldPass123!', email_otp: '654321', code: generateTOTP(secret) } },
+      okDisable
+    );
+    assert.equal(okDisable.statusCode, 200);
+    assert.equal(mfaEnabled, false);
+
+    // Emergency recovery token resets password and disables 2FA
+    mfaEnabled = true;
+    const recToken = jwt.sign(
+      { purpose: 'emergency_recovery', groupAccountId: 'ga-1', groupId: 'grp-1', recoveryEmail: 'backup@example.com' },
+      process.env.JWT_SECRET,
+      { expiresIn: '15m' }
+    );
+    const recRes = createMockRes();
+    await hostedMfa.completeEmergencyRecovery(
+      { body: { token: recToken, new_password: 'NewStrongPassword123!' } },
+      recRes
+    );
+    assert.equal(recRes.statusCode, 200);
+    assert.equal(mfaEnabled, false);
+    assert.equal(await bcrypt.compare('NewStrongPassword123!', currentHash), true);
   });
 });

@@ -87,8 +87,10 @@ export class AuthClient {
     return json;
   }
 
-  async login({ email, username, password }) {
+  async login({ email, username, password, redirectUri, state }) {
     const payload = email ? { email, password } : { username, password };
+    if (redirectUri) payload.redirect_uri = redirectUri;
+    if (state) payload.state = state;
     const resp = await this.fetch(this._buildUrl('auth/login'), {
       method: 'POST',
       headers: this._headers(),
@@ -117,7 +119,7 @@ export class AuthClient {
     return json;
   }
 
-  async googleAuth({ id_token }) {
+  async googleAuth({ id_token, redirectUri, state }) {
     if (!id_token) {
       throw new AuthError(
         'Either id_token or access_token is required for Google authentication',
@@ -129,6 +131,8 @@ export class AuthClient {
 
     const body = { id_token };
     if (this.googleClientId) body.google_client_id = this.googleClientId;
+    if (redirectUri) body.redirect_uri = redirectUri;
+    if (state) body.state = state;
 
     const resp = await this.fetch(this._buildUrl('auth/google'), {
       method: 'POST',
@@ -371,6 +375,44 @@ export class AuthClient {
     });
     const json = await safeJson(resp);
     if (!resp.ok || json?.success === false) throw toError(resp, json, 'Logout all apps failed');
+    return json;
+  }
+
+  /**
+   * Create a hosted step-up 2FA challenge for an already signed-in user (requires user access token).
+   * Returns { mfa_required, mfa_redirect_url, expires_in }.
+   */
+  async createMfaStepUpChallenge({ redirectUri, action, state, requireSetup = false } = {}) {
+    if (!redirectUri) throw new AuthError('redirectUri is required', 400, 'MISSING_REDIRECT_URI', null);
+    const resp = await this.fetch(this._buildUrl('auth/mfa/challenge'), {
+      method: 'POST',
+      headers: this._headers(),
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        action: action || undefined,
+        state: state || undefined,
+        require_setup: Boolean(requireSetup),
+      }),
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Create MFA challenge failed');
+    return json;
+  }
+
+  /**
+   * Exchange a single-use hosted MFA ?code=... callback parameter for tokens or step-up proof.
+   */
+  async exchangeMfaCode(code) {
+    if (!code) throw new AuthError('code is required', 400, 'MISSING_MFA_CODE', null);
+    const resp = await this.fetch(this._buildUrl('auth/mfa/exchange'), {
+      method: 'POST',
+      headers: this._headers(),
+      body: JSON.stringify({ code }),
+    });
+    const json = await safeJson(resp);
+    if (!resp.ok || json?.success === false) throw toError(resp, json, 'Exchange MFA code failed');
+    const token = json?.data?.access_token || json?.data?.user_token;
+    if (token) this.setToken(token);
     return json;
   }
 

@@ -4,6 +4,7 @@ const path = require('path');
 const router = express.Router();
 const publicApis = require('../controllers/publicApiController');
 const accountCenter = require('../controllers/accountCenterController');
+const hostedMfa = require('../controllers/hostedMfaController');
 
 // Language-agnostic OpenAPI 3.1 specification (public, no API key required)
 router.get('/openapi.yaml', (_req, res) => {
@@ -39,15 +40,28 @@ router.post('/account-center/public/google', accountCenter.publicAccountCenterGo
 router.post('/account-center/public/mfa/verify', accountCenter.verifyAccountCenterMFA);
 router.post('/account-center/public/refresh', accountCenter.refreshAccountCenterSession);
 
+// Hosted Redirect-Based 2FA Challenge & Emergency Recovery (no API key/secret needed)
+router.get('/account-center/public/mfa/challenge', hostedMfa.getHostedMfaChallenge);
+router.post('/account-center/public/mfa/verify-challenge', hostedMfa.verifyHostedMfaChallenge);
+router.post('/account-center/public/mfa/setup-challenge', hostedMfa.setupHostedMfaChallenge);
+router.post('/account-center/public/mfa/confirm-challenge', hostedMfa.confirmHostedMfaChallenge);
+router.post('/account-center/public/recovery/request', hostedMfa.requestEmergencyRecovery);
+router.post('/account-center/public/recovery/complete', hostedMfa.completeEmergencyRecovery);
+
 // Browser-safe Account Center routes (authenticated by end-user Bearer JWT, no API key/secret needed)
 router.get('/account-center/me/overview', accountCenter.getAccountCenterOverview);
 router.patch('/account-center/me/profile', accountCenter.updateAccountCenterProfile);
 router.post('/account-center/me/logout-all', accountCenter.logoutAllApps);
 router.delete('/account-center/me/apps/:targetAppId', accountCenter.unlinkAppFromAccountCenter);
+router.post('/account-center/me/security/otp', accountCenter.sendAccountCenterSecurityOtp);
 router.post('/account-center/me/security/change-password', accountCenter.changeAccountCenterPassword);
 router.post('/account-center/me/security/mfa/setup', accountCenter.setupGroupAccountMFA);
 router.post('/account-center/me/security/mfa/confirm', accountCenter.confirmGroupAccountMFA);
 router.post('/account-center/me/security/mfa/disable', accountCenter.disableGroupAccountMFA);
+router.post('/account-center/me/security/mfa/backup-codes/regenerate', accountCenter.regenerateGroupBackupCodes);
+router.post('/account-center/me/security/recovery-email/initiate', accountCenter.initiateRecoveryEmail);
+router.post('/account-center/me/security/recovery-email/verify-target', accountCenter.verifyRecoveryEmailTarget);
+router.delete('/account-center/me/security/recovery-email', accountCenter.removeRecoveryEmail);
 // Internal TLS domain allowlist for Caddy On-Demand TLS / edge proxy
 router.get('/internal/tls/allow-domain', accountCenter.allowTlsDomain);
 
@@ -66,6 +80,8 @@ router.post('/:apiKey/auth/google', publicApis.googleAuth);
 router.post('/:apiKey/auth/mfa/verify', publicApis.verifyMFALogin);
 router.post('/:apiKey/auth/mfa/setup-onboarding', publicApis.setupMFAOnboarding);
 router.post('/:apiKey/auth/mfa/confirm-onboarding', publicApis.confirmMFAOnboarding);
+router.post('/:apiKey/auth/mfa/challenge', publicApis.createMfaStepUpChallenge);
+router.post('/:apiKey/auth/mfa/exchange', publicApis.exchangeMfaCode);
 router.post('/:apiKey/auth/set-password-google-user', publicApis.setPasswordGoogleUser);
 router.post('/:apiKey/auth/request-password-reset', publicApis.requestPasswordReset);
 router.post('/:apiKey/auth/request-change-password-link', publicApis.requestChangePasswordLink);

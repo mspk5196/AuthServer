@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.7.7"
+$env:VERSION = "v1.8.0"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Improved account center common 2fa"
+git commit -m "Implemented the hosted redirect-based 2FA, hardened 2FA management, dual-verified recovery email, CPanel branding preview/redirect allowlist, and SDK updates"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

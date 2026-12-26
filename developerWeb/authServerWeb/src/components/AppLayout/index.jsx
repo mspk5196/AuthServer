@@ -4,6 +4,7 @@ import PrivateRoute from '../PrivateRoute';
 import PublicLayout from '../Layout/PublicLayout';
 import PortalLayout from '../Layout/PortalLayout';
 import AuthModal from '../AuthModal';
+import SeoManager from '../SeoManager';
 import { useAuth } from '../../context/AuthContext';
 import Home from '../../pages/Home';
 import Dashboard from '../../pages/Dashboard';
@@ -36,6 +37,7 @@ const AuthModalRoute = ({ mode }) => {
 const AppLayout = () => {
   return (
     <>
+      <SeoManager />
       <AuthModal />
       <Routes>
         {/* Public Pages wrapped in PublicLayout */}

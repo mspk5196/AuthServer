@@ -175,6 +175,40 @@ func (c *Client) Login(ctx context.Context, email, password string) (map[string]
 	}, "")
 }
 
+func (c *Client) LoginWithRedirect(ctx context.Context, email, password, redirectURI, state string) (map[string]any, error) {
+	payload := map[string]any{
+		"email":    email,
+		"password": password,
+	}
+	if redirectURI != "" {
+		payload["redirect_uri"] = redirectURI
+	}
+	if state != "" {
+		payload["state"] = state
+	}
+	return c.Do(ctx, http.MethodPost, "/auth/login", payload, "")
+}
+
+func (c *Client) CreateMFAStepUpChallenge(ctx context.Context, accessToken, redirectURI, action, state string, requireSetup bool) (map[string]any, error) {
+	payload := map[string]any{
+		"redirect_uri":  redirectURI,
+		"require_setup": requireSetup,
+	}
+	if action != "" {
+		payload["action"] = action
+	}
+	if state != "" {
+		payload["state"] = state
+	}
+	return c.Do(ctx, http.MethodPost, "/auth/mfa/challenge", payload, accessToken)
+}
+
+func (c *Client) ExchangeMFACode(ctx context.Context, code string) (map[string]any, error) {
+	return c.Do(ctx, http.MethodPost, "/auth/mfa/exchange", map[string]any{
+		"code": code,
+	}, "")
+}
+
 func (c *Client) VerifyMFA(ctx context.Context, mfaToken, code string) (map[string]any, error) {
 	return c.Do(ctx, http.MethodPost, "/auth/mfa/verify", map[string]any{
 		"mfa_token": mfaToken,

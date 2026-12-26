@@ -43,6 +43,7 @@ export default function AppSettings() {
   const [googleAndroidClientId, setGoogleAndroidClientId] = useState('');
   const [googleIosClientId, setGoogleIosClientId] = useState('');
   const [googleClientIds, setGoogleClientIds] = useState('');
+  const [allowedRedirectUrlsText, setAllowedRedirectUrlsText] = useState('');
   const [accessTokenTTL, setAccessTokenTTL] = useState('');
   const [extraFields, setExtraFields] = useState([]);
   const [showExtraFieldsPanel, setShowExtraFieldsPanel] = useState(true);
@@ -78,6 +79,9 @@ export default function AppSettings() {
         setExtraFields(appData.extra_fields || []);
         setUserEditPermissions(appData.user_edit_permissions || { name: true, username: true, email: true });
         setAccessTokenTTL(appData.access_token_expires_seconds || '');
+        setAllowedRedirectUrlsText(
+          Array.isArray(appData.allowed_redirect_urls) ? appData.allowed_redirect_urls.join('\n') : ''
+        );
       }
     } catch (err) {
       console.error(err);
@@ -217,6 +221,28 @@ export default function AppSettings() {
     } catch (err) {
       console.error(err);
       showNotification('Failed to save TTL', true);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveAllowedRedirectUrls() {
+    setSaving(true);
+    try {
+      const urls = allowedRedirectUrlsText
+        .split(/[\n,]+/)
+        .map((u) => u.trim())
+        .filter(Boolean);
+      const resp = await api.put(`/apps/updateApp/${appId}`, { allowed_redirect_urls: urls }, token);
+      if (resp.success) {
+        showNotification('Allowed redirect URLs saved');
+        await fetchSettings();
+      } else {
+        showNotification(resp.message || 'Failed to save redirect URLs', true);
+      }
+    } catch (err) {
+      console.error(err);
+      showNotification('Failed to save redirect URLs', true);
     } finally {
       setSaving(false);
     }
@@ -642,6 +668,34 @@ export default function AppSettings() {
                   </p>
                 </div>
               </label>
+            </div>
+
+            <div className="mt-5 pt-4 border-t border-slate-100">
+              <label className="block text-sm font-semibold text-slate-900 mb-1">
+                Allowed Hosted 2FA / Auth Redirect URLs
+              </label>
+              <p className="text-xs text-slate-500 mb-2">
+                Exact callback URLs (or origin prefixes) allowed for hosted 2FA redirects (one per line, e.g.{' '}
+                <code>https://app.example.com/auth/mfa/callback</code>). Only <code>https://</code> or{' '}
+                <code>http://localhost</code> URLs are accepted.
+              </p>
+              <textarea
+                rows={3}
+                value={allowedRedirectUrlsText}
+                onChange={(e) => setAllowedRedirectUrlsText(e.target.value)}
+                placeholder={'https://app.example.com/auth/mfa/callback\nhttp://localhost:3000/mfa/callback'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400"
+              />
+              <div className="mt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={saveAllowedRedirectUrls}
+                  disabled={saving}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {saving ? 'Saving...' : 'Save Redirect URLs'}
+                </button>
+              </div>
             </div>
           </div>
 </div>

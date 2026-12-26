@@ -1,0 +1,18 @@
+User-agent: *
+Allow: /
+Allow: /pricing
+Allow: /docs
+Allow: /policies
+Allow: /terms
+Allow: /privacy
+Allow: /refund
+Allow: /contact
+
+Disallow: /dashboard
+Disallow: /settings
+Disallow: /transactions
+Disallow: /feedback
+Disallow: /usage
+Disallow: /plans
+
+Sitemap: https://authservices.mspkapps.in/sitemap.xml

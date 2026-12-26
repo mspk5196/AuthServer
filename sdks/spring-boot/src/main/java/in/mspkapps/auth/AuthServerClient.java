@@ -91,6 +91,28 @@ public class AuthServerClient {
         return request("POST", "/auth/login", Map.of("email", email, "password", password), null);
     }
 
+    public Map<String, Object> loginWithRedirect(String email, String password, String redirectUri, String state) throws Exception {
+        Map<String, Object> body = new java.util.HashMap<>();
+        body.put("email", email);
+        body.put("password", password);
+        if (redirectUri != null && !redirectUri.isBlank()) body.put("redirect_uri", redirectUri);
+        if (state != null && !state.isBlank()) body.put("state", state);
+        return request("POST", "/auth/login", body, null);
+    }
+
+    public Map<String, Object> createMfaStepUpChallenge(String accessToken, String redirectUri, String action, String state, boolean requireSetup) throws Exception {
+        Map<String, Object> body = new java.util.HashMap<>();
+        body.put("redirect_uri", redirectUri);
+        body.put("require_setup", requireSetup);
+        if (action != null && !action.isBlank()) body.put("action", action);
+        if (state != null && !state.isBlank()) body.put("state", state);
+        return request("POST", "/auth/mfa/challenge", body, accessToken);
+    }
+
+    public Map<String, Object> exchangeMfaCode(String code) throws Exception {
+        return request("POST", "/auth/mfa/exchange", Map.of("code", code), null);
+    }
+
     public Map<String, Object> verifyMfa(String mfaToken, String code) throws Exception {
         return request("POST", "/auth/mfa/verify", Map.of("mfa_token", mfaToken, "code", code), null);
     }

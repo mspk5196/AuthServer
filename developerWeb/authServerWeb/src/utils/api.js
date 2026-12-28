@@ -75,6 +75,22 @@ const requestWithRefresh = async (endpoint, fetchInit, options = {}) => {
     }
   }
 
+  if (response.status === 429) {
+    const retrySec = Number(data?.retryAfter || response.headers.get('Retry-After') || 0);
+    const waitText =
+      retrySec >= 60
+        ? ` Please try again in ${Math.ceil(retrySec / 60)} minute(s).`
+        : retrySec > 0
+          ? ` Please try again in ${retrySec} second(s).`
+          : ' Please try again later.';
+    const baseMsg = data?.message || 'Rate limit reached — too many requests.';
+    throw new ApiError(
+      baseMsg.toLowerCase().includes('try again') ? baseMsg : `${baseMsg}${waitText}`,
+      429,
+      data
+    );
+  }
+
   throw new ApiError(
     data?.message || data?.error || 'Request failed',
     response.status,

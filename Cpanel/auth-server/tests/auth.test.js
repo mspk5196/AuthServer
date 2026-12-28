@@ -1489,4 +1489,38 @@ describe('CPanel Auth Server — Manual User Create, Edit, Verify & Delete', () 
     assert.equal(mfaEnabled, false);
     assert.equal(await bcrypt.compare('NewStrongPassword123!', currentHash), true);
   });
+
+  it('enforces tiered rate limiting with 429 RATE_LIMIT_EXCEEDED and RateLimit headers', async () => {
+    const { createRateLimiter } = require('../src/middleware/rateLimiter');
+    const limiter = createRateLimiter({
+      prefix: `test-rl-${Date.now()}`,
+      windowMs: 60000,
+      max: 2,
+      message: 'Too many test requests',
+    });
+
+    const headersStore = {};
+    const makeReq = () => ({ ip: '203.0.113.10', headers: {}, body: {} });
+    const makeRes = () => {
+      const r = createMockRes();
+      r.setHeader = (k, v) => {
+        headersStore[k] = v;
+      };
+      return r;
+    };
+
+    let nextCount = 0;
+    await limiter(makeReq(), makeRes(), () => { nextCount += 1; });
+    await limiter(makeReq(), makeRes(), () => { nextCount += 1; });
+    assert.equal(nextCount, 2);
+    assert.equal(headersStore['RateLimit-Limit'], '2');
+    assert.equal(headersStore['RateLimit-Remaining'], '0');
+
+    const blockedRes = makeRes();
+    await limiter(makeReq(), blockedRes, () => { nextCount += 1; });
+    assert.equal(nextCount, 2);
+    assert.equal(blockedRes.statusCode, 429);
+    assert.equal(blockedRes.body.error, 'RATE_LIMIT_EXCEEDED');
+    assert.ok(headersStore['Retry-After']);
+  });
 });

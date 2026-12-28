@@ -19,6 +19,21 @@ const handleAuthError = (status, data) => {
   }
 };
 
+const formatApiError = (res, data) => {
+  if (res.status === 429) {
+    const retrySec = Number(data?.retryAfter || res.headers.get('Retry-After') || 0);
+    const waitText =
+      retrySec >= 60
+        ? ` Please try again in ${Math.ceil(retrySec / 60)} minute(s).`
+        : retrySec > 0
+          ? ` Please try again in ${retrySec} second(s).`
+          : ' Please try again later.';
+    const baseMsg = data?.message || 'Rate limit reached — too many requests.';
+    return baseMsg.toLowerCase().includes('try again') ? baseMsg : `${baseMsg}${waitText}`;
+  }
+  return data?.message || 'Request failed';
+};
+
 export const api = {
   get: async (path, token) => {
     const res = await fetch(`${API_BASE_URL}${path}`, {
@@ -32,7 +47,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       handleAuthError(res.status, data);
-      throw Object.assign(new Error(data.message || 'Request failed'), { data });
+      throw Object.assign(new Error(formatApiError(res, data)), { data, status: res.status });
     }
     return data;
   },
@@ -50,7 +65,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       handleAuthError(res.status, data);
-      throw Object.assign(new Error(data.message || 'Request failed'), { data });
+      throw Object.assign(new Error(formatApiError(res, data)), { data, status: res.status });
     }
     return data;
   },
@@ -68,7 +83,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       handleAuthError(res.status, data);
-      throw Object.assign(new Error(data.message || 'Request failed'), { data });
+      throw Object.assign(new Error(formatApiError(res, data)), { data, status: res.status });
     }
     return data;
   },
@@ -85,7 +100,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       handleAuthError(res.status, data);
-      throw Object.assign(new Error(data.message || 'Request failed'), { data });
+      throw Object.assign(new Error(formatApiError(res, data)), { data, status: res.status });
     }
     return data;
   },

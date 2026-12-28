@@ -14,6 +14,7 @@ const settingsRoutes = require('./routes/settingsRoutes.js');
 const appRoutes = require('./routes/appRoutes.js');
 const publicApiRoutes = require('./routes/publicApiRoutes.js');
 const groupSettingsRoutes = require('./routes/groupSettingsRoutes.js');
+const { cpanelApiLimiter } = require('./middleware/rateLimiter.js');
 
 const app = express();
 
@@ -55,11 +56,12 @@ if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_CORS === 'true')
 app.set('trust proxy', true);
 
 app.use(express.json({
+  limit: '100kb',
   verify: (req, _res, buf) => {
     req.rawBody = buf;
   },
 }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(
   helmet({
     crossOriginOpenerPolicy: false,
@@ -75,6 +77,7 @@ app.use((req, res, next) => {
 });
 
 // routes
+app.use(`/api/${API_VERSION}/developer`, cpanelApiLimiter);
 app.use(`/api/${API_VERSION}/developer`, authRoutes);
 app.use(`/api/${API_VERSION}/developer`, settingsRoutes);
 app.use(`/api/${API_VERSION}/developer/apps`, appRoutes);

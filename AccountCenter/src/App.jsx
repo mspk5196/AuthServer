@@ -16,6 +16,21 @@ const STORAGE_SCOPE = (() => {
 
 const storageKey = (base) => `${base}:${STORAGE_SCOPE}`;
 
+const formatApiError = (res, data, fallback) => {
+  if (res?.status === 429) {
+    const retrySec = Number(data?.retryAfter || res.headers?.get?.('Retry-After') || 0);
+    const waitText =
+      retrySec >= 60
+        ? ` Please try again in ${Math.ceil(retrySec / 60)} minute(s).`
+        : retrySec > 0
+          ? ` Please try again in ${retrySec} second(s).`
+          : ' Please try again later.';
+    const baseMsg = data?.message || 'Rate limit reached — too many requests.';
+    return baseMsg.toLowerCase().includes('try again') ? baseMsg : `${baseMsg}${waitText}`;
+  }
+  return data?.message || fallback;
+};
+
 const safeHref = (url) => {
   if (typeof url !== 'string' || !url.trim()) return '';
   try {
@@ -426,7 +441,7 @@ export default function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Sign-in failed');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Sign-in failed'));
       if (data.mfa_required && data.mfa_token) {
         setMfaChallengeToken(data.mfa_token);
         setMfaChallengeCode('');
@@ -460,7 +475,7 @@ export default function App() {
         body: JSON.stringify({ mfa_token: mfaChallengeToken, code: mfaChallengeCode }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid 2FA code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Invalid 2FA code'));
       setMfaChallengeToken('');
       setMfaChallengeCode('');
       sessionStorage.setItem(storageKey('ac_access_token'), data.data.access_token);
@@ -493,7 +508,7 @@ export default function App() {
         }
       );
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to change password');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to change password'));
       setCurrentPassword('');
       setNewPassword('');
       setNotice(data.message || 'Password updated');
@@ -599,7 +614,7 @@ export default function App() {
         body: JSON.stringify({ purpose }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to send verification code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to send verification code'));
       setNotice(data.message || 'Verification code sent to your primary email.');
     } catch (err) {
       setError(err.message);
@@ -623,7 +638,7 @@ export default function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid verification code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Invalid verification code'));
       setBackupCodes(data.data?.backup_codes || []);
       setMfaSetup(null);
       setMfaCode('');
@@ -651,7 +666,7 @@ export default function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to disable 2FA');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to disable 2FA'));
       setShowDisableMfaForm(false);
       setMfaActionPassword('');
       setMfaActionOtp('');
@@ -682,7 +697,7 @@ export default function App() {
         }
       );
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to regenerate backup codes');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to regenerate backup codes'));
       setBackupCodes(data.data?.backup_codes || []);
       setShowRegenerateCodesForm(false);
       setMfaActionPassword('');
@@ -713,7 +728,7 @@ export default function App() {
         }
       );
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to initiate recovery email');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to initiate recovery email'));
       setRecoveryStep('pending_verify');
       setMfaActionPassword('');
       setRecoveryPrimaryOtp('');
@@ -741,7 +756,7 @@ export default function App() {
         }
       );
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid recovery email code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Invalid recovery email code'));
       setRecoveryStep('idle');
       setRecoveryTargetEmail('');
       setRecoveryTargetOtp('');
@@ -787,7 +802,7 @@ export default function App() {
         body: JSON.stringify({ mfa_token: mfaChallengeQueryToken, code: hostedMfaCode }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid verification code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Invalid verification code'));
       if (data.data?.redirect_url) {
         window.location.href = data.data.redirect_url;
       }
@@ -828,7 +843,7 @@ export default function App() {
         body: JSON.stringify({ mfa_token: mfaChallengeQueryToken, code: hostedMfaSetupCode }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Invalid verification code');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Invalid verification code'));
       const codes = data.data?.backup_codes || [];
       const redirectUrl = data.data?.redirect_url || '';
       if (codes.length > 0 && redirectUrl) {
@@ -863,7 +878,7 @@ export default function App() {
         }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to request recovery');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to request recovery'));
       setNotice(data.message);
     } catch (err) {
       setError(err.message);
@@ -888,7 +903,7 @@ export default function App() {
         body: JSON.stringify({ token: recoveryToken, new_password: recoveryNewPassword }),
       });
       const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.message || 'Failed to complete recovery');
+      if (!res.ok || !data.success) throw new Error(formatApiError(res, data, 'Failed to complete recovery'));
       setRecoveryCompleted(true);
       setNotice(data.message || 'Password reset and 2FA disabled.');
     } catch (err) {

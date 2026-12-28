@@ -12,6 +12,7 @@ const authRoutes = require('./routes/authRoutes.js');
 const cPanelRoutes = require('./routes/cPanelRoutes.js');
 const paymentController = require('./controllers/paymentController.js');
 const { getRedis } = require('./config/redisClient.js');
+const { devApiLimiter } = require('./middleware/rateLimiter.js');
 
 // v2 routes
 const planRoutesV2       = require('./routes/v2/planRoutesV2.js');
@@ -62,11 +63,12 @@ if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_CORS === 'true')
 
 // Capture raw body for webhook HMAC signature verification
 app.use(express.json({
+  limit: '100kb',
   verify: (req, res, buf) => {
     req.rawBody = buf;
   }
 }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true, limit: '100kb' }));
 app.use(
   helmet({
     crossOriginOpenerPolicy: false,
@@ -83,6 +85,7 @@ app.use((req, res, next) => {
 
 // Razorpay webhook — intentionally unversioned (Razorpay callback URL is fixed)
 app.post('/api/razorpay/webhook', paymentController.handleWebhook);
+app.use('/api', devApiLimiter);
 
 // ── Stable versionless Google OAuth callback (never changes regardless of API_VERSION) ──
 app.get('/api/developer/auth/google/callback', require('./controllers/authController').googleCallback);

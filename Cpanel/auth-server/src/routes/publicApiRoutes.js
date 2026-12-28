@@ -5,6 +5,7 @@ const router = express.Router();
 const publicApis = require('../controllers/publicApiController');
 const accountCenter = require('../controllers/accountCenterController');
 const hostedMfa = require('../controllers/hostedMfaController');
+const { authStrictLimiter, otpLimiter, publicSdkLimiter } = require('../middleware/rateLimiter');
 
 // Language-agnostic OpenAPI 3.1 specification (public, no API key required)
 router.get('/openapi.yaml', (_req, res) => {
@@ -35,32 +36,32 @@ router.post('/auth/verify-change-password', publicApis.verifyChangePassword);
 
 // Public Account Center config & browser sign-in (resolved by slug or X-Forwarded-Host custom domain)
 router.get('/account-center/public/config', accountCenter.getPublicAccountCenterConfig);
-router.post('/account-center/public/login', accountCenter.publicAccountCenterLogin);
-router.post('/account-center/public/google', accountCenter.publicAccountCenterGoogleLogin);
-router.post('/account-center/public/mfa/verify', accountCenter.verifyAccountCenterMFA);
+router.post('/account-center/public/login', authStrictLimiter, accountCenter.publicAccountCenterLogin);
+router.post('/account-center/public/google', authStrictLimiter, accountCenter.publicAccountCenterGoogleLogin);
+router.post('/account-center/public/mfa/verify', authStrictLimiter, accountCenter.verifyAccountCenterMFA);
 router.post('/account-center/public/refresh', accountCenter.refreshAccountCenterSession);
 
 // Hosted Redirect-Based 2FA Challenge & Emergency Recovery (no API key/secret needed)
 router.get('/account-center/public/mfa/challenge', hostedMfa.getHostedMfaChallenge);
-router.post('/account-center/public/mfa/verify-challenge', hostedMfa.verifyHostedMfaChallenge);
-router.post('/account-center/public/mfa/setup-challenge', hostedMfa.setupHostedMfaChallenge);
-router.post('/account-center/public/mfa/confirm-challenge', hostedMfa.confirmHostedMfaChallenge);
-router.post('/account-center/public/recovery/request', hostedMfa.requestEmergencyRecovery);
-router.post('/account-center/public/recovery/complete', hostedMfa.completeEmergencyRecovery);
+router.post('/account-center/public/mfa/verify-challenge', authStrictLimiter, hostedMfa.verifyHostedMfaChallenge);
+router.post('/account-center/public/mfa/setup-challenge', authStrictLimiter, hostedMfa.setupHostedMfaChallenge);
+router.post('/account-center/public/mfa/confirm-challenge', authStrictLimiter, hostedMfa.confirmHostedMfaChallenge);
+router.post('/account-center/public/recovery/request', otpLimiter, hostedMfa.requestEmergencyRecovery);
+router.post('/account-center/public/recovery/complete', otpLimiter, hostedMfa.completeEmergencyRecovery);
 
 // Browser-safe Account Center routes (authenticated by end-user Bearer JWT, no API key/secret needed)
 router.get('/account-center/me/overview', accountCenter.getAccountCenterOverview);
 router.patch('/account-center/me/profile', accountCenter.updateAccountCenterProfile);
 router.post('/account-center/me/logout-all', accountCenter.logoutAllApps);
 router.delete('/account-center/me/apps/:targetAppId', accountCenter.unlinkAppFromAccountCenter);
-router.post('/account-center/me/security/otp', accountCenter.sendAccountCenterSecurityOtp);
-router.post('/account-center/me/security/change-password', accountCenter.changeAccountCenterPassword);
+router.post('/account-center/me/security/otp', otpLimiter, accountCenter.sendAccountCenterSecurityOtp);
+router.post('/account-center/me/security/change-password', authStrictLimiter, accountCenter.changeAccountCenterPassword);
 router.post('/account-center/me/security/mfa/setup', accountCenter.setupGroupAccountMFA);
-router.post('/account-center/me/security/mfa/confirm', accountCenter.confirmGroupAccountMFA);
-router.post('/account-center/me/security/mfa/disable', accountCenter.disableGroupAccountMFA);
-router.post('/account-center/me/security/mfa/backup-codes/regenerate', accountCenter.regenerateGroupBackupCodes);
-router.post('/account-center/me/security/recovery-email/initiate', accountCenter.initiateRecoveryEmail);
-router.post('/account-center/me/security/recovery-email/verify-target', accountCenter.verifyRecoveryEmailTarget);
+router.post('/account-center/me/security/mfa/confirm', authStrictLimiter, accountCenter.confirmGroupAccountMFA);
+router.post('/account-center/me/security/mfa/disable', authStrictLimiter, accountCenter.disableGroupAccountMFA);
+router.post('/account-center/me/security/mfa/backup-codes/regenerate', authStrictLimiter, accountCenter.regenerateGroupBackupCodes);
+router.post('/account-center/me/security/recovery-email/initiate', otpLimiter, accountCenter.initiateRecoveryEmail);
+router.post('/account-center/me/security/recovery-email/verify-target', otpLimiter, accountCenter.verifyRecoveryEmailTarget);
 router.delete('/account-center/me/security/recovery-email', accountCenter.removeRecoveryEmail);
 // Internal TLS domain allowlist for Caddy On-Demand TLS / edge proxy
 router.get('/internal/tls/allow-domain', accountCenter.allowTlsDomain);
@@ -73,22 +74,23 @@ router.get('/developer/user/:user_id', publicApis.verifyDeveloperCredentials, pu
 
 // All routes below require API key and secret
 router.use(publicApis.verifyAppCredentials);
+router.use('/:apiKey', publicSdkLimiter);
 // Auth endpoints
-router.post('/:apiKey/auth/register', publicApis.registerUser);
-router.post('/:apiKey/auth/login', publicApis.loginUser);
-router.post('/:apiKey/auth/google', publicApis.googleAuth);
-router.post('/:apiKey/auth/mfa/verify', publicApis.verifyMFALogin);
+router.post('/:apiKey/auth/register', authStrictLimiter, publicApis.registerUser);
+router.post('/:apiKey/auth/login', authStrictLimiter, publicApis.loginUser);
+router.post('/:apiKey/auth/google', authStrictLimiter, publicApis.googleAuth);
+router.post('/:apiKey/auth/mfa/verify', authStrictLimiter, publicApis.verifyMFALogin);
 router.post('/:apiKey/auth/mfa/setup-onboarding', publicApis.setupMFAOnboarding);
-router.post('/:apiKey/auth/mfa/confirm-onboarding', publicApis.confirmMFAOnboarding);
+router.post('/:apiKey/auth/mfa/confirm-onboarding', authStrictLimiter, publicApis.confirmMFAOnboarding);
 router.post('/:apiKey/auth/mfa/challenge', publicApis.createMfaStepUpChallenge);
-router.post('/:apiKey/auth/mfa/exchange', publicApis.exchangeMfaCode);
-router.post('/:apiKey/auth/set-password-google-user', publicApis.setPasswordGoogleUser);
-router.post('/:apiKey/auth/request-password-reset', publicApis.requestPasswordReset);
-router.post('/:apiKey/auth/request-change-password-link', publicApis.requestChangePasswordLink);
+router.post('/:apiKey/auth/mfa/exchange', authStrictLimiter, publicApis.exchangeMfaCode);
+router.post('/:apiKey/auth/set-password-google-user', authStrictLimiter, publicApis.setPasswordGoogleUser);
+router.post('/:apiKey/auth/request-password-reset', otpLimiter, publicApis.requestPasswordReset);
+router.post('/:apiKey/auth/request-change-password-link', otpLimiter, publicApis.requestChangePasswordLink);
 router.post('/:apiKey/auth/verify-token', publicApis.verifyAccessToken);
 router.post('/:apiKey/auth/refresh-token', publicApis.refreshUserToken);
 // router.post('/:apiKey/auth/change-password', publicApis.changePassword);
-router.post('/:apiKey/auth/resend-verification', publicApis.resendVerification);
+router.post('/:apiKey/auth/resend-verification', otpLimiter, publicApis.resendVerification);
 router.post('/:apiKey/auth/delete-account', publicApis.deleteAccount);
 
 // User profile (requires Bearer token)

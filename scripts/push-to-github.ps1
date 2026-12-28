@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.8.5"
+$env:VERSION = "v1.8.6"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Modified docs"
+git commit -m "Implemented rate limiting"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

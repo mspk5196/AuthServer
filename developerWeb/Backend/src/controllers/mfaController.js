@@ -13,33 +13,6 @@ const {
   verifyBackupCode
 } = require('../utils/totp');
 
-
-const ensureMfaTable = async () => {
-  try {
-    await pool.query(`
-      CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-      CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-      ALTER TABLE "public"."developers" ADD COLUMN IF NOT EXISTS "mfa_enabled" BOOLEAN NOT NULL DEFAULT FALSE;
-      CREATE TABLE IF NOT EXISTS "public"."dev_mfa_settings" (
-        "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        "developer_id" UUID NOT NULL REFERENCES "public"."developers"("id") ON DELETE CASCADE,
-        "mfa_enabled" BOOLEAN NOT NULL DEFAULT FALSE,
-        "secret_encrypted" TEXT,
-        "backup_codes" JSONB DEFAULT '[]'::jsonb,
-        "pending_secret" TEXT,
-        "confirmed_at" TIMESTAMP(6),
-        "created_at" TIMESTAMP(6) DEFAULT NOW(),
-        "updated_at" TIMESTAMP(6) DEFAULT NOW(),
-        CONSTRAINT "uq_dev_mfa_developer" UNIQUE ("developer_id")
-      );
-      CREATE INDEX IF NOT EXISTS "idx_dev_mfa_developer_id" ON "public"."dev_mfa_settings"("developer_id");
-    `);
-  } catch (err) {
-    console.error('ensureMfaTable check:', err.message);
-  }
-};
-ensureMfaTable();
-
 const parseExpiryToMs = (str) => {
   if (!str) return undefined;
   if (/^\d+$/.test(str)) return parseInt(str, 10) * 1000;
@@ -507,32 +480,15 @@ exports.setupMFAOnboarding = async (req, res) => {
     const encryptedSecret = mfaEncryptAES(secretBase32);
     const { plainCodes, hashedRecords } = await generateBackupCodes(8);
 
-    try {
-      await pool.query(
-        `INSERT INTO dev_mfa_settings (developer_id, pending_secret, backup_codes, updated_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (developer_id) DO UPDATE SET
-           pending_secret = $2,
-           backup_codes = $3,
-           updated_at = NOW()`,
-        [developerId, encryptedSecret, JSON.stringify(hashedRecords)]
-      );
-    } catch (insertErr) {
-      if (insertErr.code === '42P01') {
-        await ensureMfaTable();
-        await pool.query(
-          `INSERT INTO dev_mfa_settings (developer_id, pending_secret, backup_codes, updated_at)
-           VALUES ($1, $2, $3, NOW())
-           ON CONFLICT (developer_id) DO UPDATE SET
-             pending_secret = $2,
-             backup_codes = $3,
-             updated_at = NOW()`,
-          [developerId, encryptedSecret, JSON.stringify(hashedRecords)]
-        );
-      } else {
-        throw insertErr;
-      }
-    }
+    await pool.query(
+      `INSERT INTO dev_mfa_settings (developer_id, pending_secret, backup_codes, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (developer_id) DO UPDATE SET
+         pending_secret = $2,
+         backup_codes = $3,
+         updated_at = NOW()`,
+      [developerId, encryptedSecret, JSON.stringify(hashedRecords)]
+    );
 
     const issuer = 'MSPK Developer Portal';
     const otpAuthUri = generateOtpAuthUri(issuer, dev.email, secretBase32);

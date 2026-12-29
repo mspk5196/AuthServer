@@ -8,30 +8,6 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 const MAX_FILES = 3;
 
 /**
- * Ensure dev_feedback_messages table exists in authserver_db
- */
-const ensureMessagesTable = async () => {
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS dev_feedback_messages (
-        id SERIAL PRIMARY KEY,
-        feedback_id UUID NOT NULL REFERENCES dev_feedback(id) ON DELETE CASCADE,
-        sender_type VARCHAR(20) NOT NULL,
-        sender_id VARCHAR(255),
-        sender_name VARCHAR(255),
-        sender_email VARCHAR(255),
-        message TEXT NOT NULL,
-        attachments JSONB DEFAULT '[]'::jsonb,
-        email_ref_id VARCHAR(50),
-        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-  } catch (err) {
-    console.warn('[feedbackController] ensureMessagesTable notice:', err.message);
-  }
-};
-
-/**
  * POST /feedback
  * Developer submits feedback or issue
  */
@@ -108,8 +84,6 @@ const submitFeedback = async (req, res) => {
         return res.status(400).json({ success: false, message: 'Invalid group_id' });
       }
     }
-
-    await ensureMessagesTable();
 
     // ── Insert ───────────────────────────────────────────────────────────────
     const insertRes = await pool.query(
@@ -224,8 +198,6 @@ const getFeedbackThread = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Feedback not found' });
     }
 
-    await ensureMessagesTable();
-
     const msgRes = await pool.query(
       `SELECT * FROM dev_feedback_messages WHERE feedback_id = $1 ORDER BY created_at ASC`,
       [id]
@@ -286,8 +258,6 @@ const developerReplyFeedback = async (req, res) => {
         }
       }
     }
-
-    await ensureMessagesTable();
 
     // Insert message
     const msgInsert = await pool.query(

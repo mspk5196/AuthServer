@@ -6,6 +6,7 @@ resources:
   - cpanel-backend.yaml
   - developer-backend.yaml
   - frontends.yaml
-  - migration-job.yaml
+  # Enable once mspkapps/auth-migrations image is built and pushed to Docker Hub:
+  # - migration-job.yaml
   - network-policy.yaml
   - ingress.yaml

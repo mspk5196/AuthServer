@@ -54,20 +54,52 @@ pipeline {
         }
       }
     }
+
+    stage('Build & Push Images') {
+      steps {
+        withCredentials([usernamePassword(
+          credentialsId: 'dockerhub-creds',
+          usernameVariable: 'DOCKER_USER',
+          passwordVariable: 'DOCKER_PASS'
+        )]) {
+          sh '''
+            bash -lc '
+              set -e
+
+              echo "🔐 Loading environment variables..."
+              source scripts/load-env.sh
+
+              echo "🔐 Logging into Docker Hub..."
+              echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+
+              echo "🏗️ Building images..."
+              docker compose \
+                -f docker/docker-compose.ci.yml \
+                build
+
+              echo "📦 Pushing images..."
+              docker compose \
+                -f docker/docker-compose.ci.yml \
+                push
+            '
+          '''
+        }
+      }
+    }
   }
 
   post {
     success {
       emailext(
         to: "ci@mspkapps.in",
-        subject: "✅ ${env.APP} merged test → main (Build #${env.BUILD_NUMBER})",
+        subject: "✅ ${env.APP} merged test → main & pushed ${env.IMAGE_TAG} (Build #${env.BUILD_NUMBER})",
         body: """
 SUCCESS ✅
 
 Application : ${env.APP}
 Build Number: ${env.BUILD_NUMBER}
 Image Tag   : ${env.IMAGE_TAG}
-Branch      : test → main (No production deploy)
+Branch      : test → main (Images pushed to Docker Hub; ready for Argo CD sync)
 """,
         attachLog: true,
         compressLog: true

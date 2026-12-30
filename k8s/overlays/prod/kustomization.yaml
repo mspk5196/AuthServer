@@ -10,14 +10,14 @@ resources:
 
 images:
   - name: mspkapps/cpanel-backend
-    newTag: v1.8.9
+    newTag: v1.8.10
   - name: mspkapps/cpanel-frontend
-    newTag: v1.8.9
+    newTag: v1.8.10
   - name: mspkapps/dev-backend
-    newTag: v1.8.9
+    newTag: v1.8.10
   - name: mspkapps/dev-frontend
-    newTag: v1.8.9
+    newTag: v1.8.10
   - name: mspkapps/account-center-frontend
-    newTag: v1.8.9
+    newTag: v1.8.10
   - name: mspkapps/auth-migrations
-    newTag: v1.8.9
+    newTag: v1.8.10

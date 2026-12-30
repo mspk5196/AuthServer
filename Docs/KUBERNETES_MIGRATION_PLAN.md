@@ -154,7 +154,7 @@ Eliminate direct database coupling and manual product registration by switching 
 ## 8. DevOps Tools & HLD Concepts to Try
 
 ### Traffic, Resilience & HLD Patterns
-- **Rate Limiting & API Gateway:** Configure Ingress-NGINX rate limiting annotations, or try **Kubernetes Gateway API** (Envoy Gateway / Kong) for traffic splitting and **Canary Deployments** (e.g., send 10% of `auth-service` traffic to `v1.9.0`, 90% to `v1.8.6`).
+- **Rate Limiting & API Gateway:** Configure Ingress-NGINX rate limiting annotations, or try **Kubernetes Gateway API** (Envoy Gateway / Kong) for traffic splitting and **Canary Deployments** (e.g., send 10% of `auth-service` traffic to `v1.8.10`, 90% to `v1.8.6`).
 - **Circuit Breaking & Retries:** On 16 GB+ nodes (or cloud), add **Linkerd** (lightweight service mesh) for automatic mTLS between microservices, retries, and golden metrics.
 - **Zero-Trust Networking:** Write K8s **NetworkPolicies** (e.g., only `auth-service` backends can reach `auth-redis:6379`; frontends cannot talk to Redis directly).
 

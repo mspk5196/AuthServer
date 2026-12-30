@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.8.6"
+$env:VERSION = "v1.8.7"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Removed backend based db schema update commands"
+git commit -m "Implemented K8s"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

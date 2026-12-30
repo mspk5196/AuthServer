@@ -4,12 +4,6 @@ metadata:
   name: auth-server-ingress
   annotations:
     nginx.ingress.kubernetes.io/proxy-body-size: "10m"
-    # Block external access to /internal/* endpoints (used only by AdminMspkApps inside cluster)
-    nginx.ingress.kubernetes.io/server-snippet: |
-      location ~* ^/internal/ {
-        deny all;
-        return 403;
-      }
 spec:
   ingressClassName: nginx
   rules:

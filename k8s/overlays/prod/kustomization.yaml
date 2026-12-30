@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: apps
+
+resources:
+  - ../../base
+  # Uncomment after generating sealed-secrets.yaml with kubeseal:
+  - sealed-secrets.yaml
+
+images:
+  - name: mspkapps/cpanel-backend
+    newTag: v1.8.7
+  - name: mspkapps/cpanel-frontend
+    newTag: v1.8.7
+  - name: mspkapps/dev-backend
+    newTag: v1.8.7
+  - name: mspkapps/dev-frontend
+    newTag: v1.8.7
+  - name: mspkapps/account-center-frontend
+    newTag: v1.8.7
+  - name: mspkapps/auth-migrations
+    newTag: v1.8.7

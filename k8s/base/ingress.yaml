@@ -1,0 +1,59 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: auth-server-ingress
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    # Block external access to /internal/* endpoints (used only by AdminMspkApps inside cluster)
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location ~* ^/internal/ {
+        deny all;
+        return 403;
+      }
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: cpanel.mspkapps.in
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: cpanel-backend
+                port:
+                  number: 5000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cpanel-frontend
+                port:
+                  number: 4000
+    - host: dev.mspkapps.in
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: developer-backend
+                port:
+                  number: 5000
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: developer-frontend
+                port:
+                  number: 4000
+    - host: accounts.mspkapps.in
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: account-center-frontend
+                port:
+                  number: 80

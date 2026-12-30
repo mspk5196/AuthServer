@@ -54,86 +54,20 @@ pipeline {
         }
       }
     }
-
-    stage('Build & Push Images') {
-      steps {
-        withCredentials([usernamePassword(
-          credentialsId: 'dockerhub-creds',
-          usernameVariable: 'DOCKER_USER',
-          passwordVariable: 'DOCKER_PASS'
-        )]) {
-          sh '''
-            bash -lc '
-              set -e
-
-              echo "🔐 Loading environment variables..."
-              source scripts/load-env.sh
-
-              echo "🔐 Logging into Docker Hub..."
-              echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
-
-              echo "🏗️ Building images..."
-              docker compose \
-                -f docker/docker-compose.ci.yml \
-                build
-
-              echo "📦 Pushing images..."
-              docker compose \
-                -f docker/docker-compose.ci.yml \
-                push
-            '
-          '''
-        }
-      }
-    }
-
-    stage('Sync Infra Files') {
-      steps {
-        sh '''
-          set -e
-          mkdir -p ${RUNTIME_ROOT}
-
-          cp docker/docker-compose.base.yml \
-             docker/docker-compose.prod.yml \
-             ${RUNTIME_ROOT}/
-        '''
-      }
-    }
-
-    stage('Deploy to Production') {
-      steps {
-        sh '''
-          set -e
-
-          docker pull mspkapps/cpanel-backend:${IMAGE_TAG}
-          docker pull mspkapps/cpanel-frontend:${IMAGE_TAG}
-          docker pull mspkapps/dev-backend:${IMAGE_TAG}
-          docker pull mspkapps/dev-frontend:${IMAGE_TAG}
-          docker pull mspkapps/account-center-frontend:${IMAGE_TAG}
-
-          cd ${RUNTIME_ROOT}
-
-          docker compose \
-            -f docker-compose.base.yml \
-            -f docker-compose.prod.yml \
-            up -d
-        '''
-      }
-    }
   }
 
   post {
     success {
       emailext(
         to: "ci@mspkapps.in",
-        subject: "✅ ${env.APP} deployed to PRODUCTION (Build #${env.BUILD_NUMBER})",
+        subject: "✅ ${env.APP} merged test → main (Build #${env.BUILD_NUMBER})",
         body: """
 SUCCESS ✅
 
 Application : ${env.APP}
 Build Number: ${env.BUILD_NUMBER}
 Image Tag   : ${env.IMAGE_TAG}
-Branch      : main
+Branch      : test → main (No production deploy)
 """,
         attachLog: true,
         compressLog: true

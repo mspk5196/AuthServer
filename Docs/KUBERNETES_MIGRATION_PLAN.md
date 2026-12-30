@@ -25,7 +25,7 @@ Split your setup into **two layers** so you can recreate everything on AWS or a 
 
 ### Layer 1: Terraform / OpenTofu (Infrastructure + Cluster Add-ons)
 Use **Terraform** with separate environment directories (`envs/wsl-local` and `envs/aws-prod`):
-- **Shared Terraform Module (`modules/k8s-addons`):** Uses the Terraform `helm` and `kubernetes` providers to install `ingress-nginx`, `argocd`, `atlas-operator`, `sealed-secrets`, `prometheus/grafana`, and `metrics-server` identically on **any** K8s cluster.
+- **Shared Terraform Module (`modules/k8s-addons`):** Uses the Terraform `helm` and `kubernetes` providers to install `ingress-nginx`, `argocd`, `sealed-secrets`, `prometheus/grafana`, and `metrics-server` identically on **any** K8s cluster.
 - **AWS-only Module (`envs/aws-prod`):** Provisions VPC, EKS cluster, Node Groups, S3 buckets, and IAM roles, then passes the EKS kubeconfig to the exact same `modules/k8s-addons` module.
 
 ### Layer 2: Kustomize or Helm + ArgoCD (Applications)
@@ -59,27 +59,26 @@ To implement real load balancing (and learn the **HLD** behind it), combine **4 
 
 ---
 
-## 4. Database Architecture & Schema Migrations (PostgreSQL + Atlas)
+## 4. Database Architecture & Schema Migrations (PostgreSQL + `golang-migrate`)
 
 ### Where PostgreSQL Lives
 - **Initial (WSL2 Phase):** Keep PostgreSQL running on the **Windows 11 host** to protect production data while learning K8s and save ~400–600 MB RAM inside WSL2.
 - **K8s Abstraction:** Expose it inside K3s via a headless `Service` + `EndpointSlice` (e.g., `postgres-service.apps.svc.cluster.local`). When moving to **AWS**, swap only that Service to an `ExternalName` pointing to **AWS RDS** (or deploy **CloudNativePG** in-cluster)—with zero changes to app configs.
-- **Schema Isolation:** `auth-server` and `adminpanel` each own their own Postgres schema (`auth` and `admin`) and their own migration history table (`atlas_schema_revisions`).
+- **Schema Isolation:** `auth-server` and `adminpanel` each own their own Postgres schema (`auth` and `admin`) and their own migration history table (`schema_migrations` per schema via `?x-migrations-table=`).
 
-### Migration Tool Choice: **Atlas** (`ariga.io/atlas`) + **Atlas Kubernetes Operator**
-- **Why Atlas (instead of Prisma Migrate or Flyway):**
-  1. **ArgoCD & GitOps Native:** The **Atlas Kubernetes Operator** runs migrations via an `AtlasMigration` CRD YAML tracked in Git—ArgoCD syncs and executes it automatically without custom Jenkins `kubectl` glue.
-  2. **Terraform Portability:** Follows the same declarative/versioned IaC model as Terraform (and has an official `ariga/atlas` Terraform provider).
-  3. **Prevents Broken/Wrong Migrations:** Built-in **migration linting** and **drift detection** catch destructive drops or table locks in CI before they ever touch production.
-  4. **Low RAM Footprint:** Lightweight Go binary (~30–50 MB RAM) compared to JVM-based tools like Flyway (~250–400 MB RAM spike), fitting your `7.8 GiB` WSL2 budget.
-  5. **ORM-Agnostic:** Uses standard versioned SQL files (no reliance on Prisma Migrate), decoupling DB changes from app code.
+### Migration Tool Choice: **`golang-migrate`** (`migrate/migrate`) + **ArgoCD `PreSync` Hook (`Job`)**
+- **Why `golang-migrate`:**
+  1. **CPU & RAM Friendly:** Tiny ~15 MB static binary (`migrate/migrate`) that runs on any x86_64 CPU (including Intel Pentium 5405U without AVX, where prebuilt `atlas` binaries fail with `Illegal instruction`) and uses minimal RAM.
+  2. **ArgoCD & GitOps Native:** Runs as an isolated **Kubernetes `Job`** tagged with `argocd.argoproj.io/hook: PreSync` inside each project's `k8s/` manifests—ArgoCD runs it automatically *before* rolling out new pods.
+  3. **ORM-Agnostic & Pure SQL:** Uses standard versioned `up.sql` / `down.sql` files (no Prisma Migrate), decoupling DB changes from app code.
+  4. **Advisory Locking:** Built-in PostgreSQL advisory lock prevents concurrent migration races.
 
-### How Atlas Is Used (Dev → CI → Kubernetes)
-1. **Dev (Laptop):** Author/generate versioned `.sql` migration files in `migrations/` using `atlas migrate diff` (or plain SQL), and commit to Git.
-2. **CI Gate (Jenkins):** Spin up an ephemeral Postgres container, run `atlas migrate lint` (blocks unsafe changes) and `atlas migrate apply` to verify from scratch before building app images.
+### How `golang-migrate` Is Used (Dev → CI → Kubernetes)
+1. **Dev (Laptop):** Author versioned `001_init.up.sql` / `001_init.down.sql` files in `<project>/migrations/` and commit to Git.
+2. **CI Gate (Jenkins):** Spin up an ephemeral Postgres container and run `migrate -path ./migrations -database ... up` to verify migrations apply cleanly from scratch before building app images.
 3. **Pre-Migration Backup:** Trigger `pg_dump` (or RDS snapshot in AWS) before production apply.
-4. **CD Execution (Atlas Operator + ArgoCD):**
-   - `AtlasMigration` runs **once** in-cluster (using a Postgres advisory lock) *before* `Deployment` pods update—never inside app container startup.
+4. **CD Execution (ArgoCD `PreSync` Hook `Job`):**
+   - The `Job` runs **once** in-cluster *before* `Deployment` pods update—never inside app container startup.
    - Use the **Expand-and-Contract** pattern (add nullable column → deploy `replicas: 2+` → backfill → drop old column in next release) for zero-downtime rollouts.
 
 ---
@@ -144,7 +143,7 @@ Eliminate direct database coupling and manual product registration by switching 
 | **1. Bootstrap** | Enable `systemd` in `/etc/wsl.conf`, install K3s (`--disable traefik`), `helm`, `k9s`. | Control plane, `kubeconfig`, CNI, CoreDNS |
 | **2. Ingress & Edge** | Install `ingress-nginx` via Helm; deploy `cloudflared` as a K8s `Deployment` pointing to internal `ingress-nginx` ClusterIP. | Ingress, L7 routing, internal DNS (`svc.cluster.local`) |
 | **3. State & Secrets** | Convert `.env` files to `ConfigMap` + **Sealed Secrets** (encrypted in Git). Deploy `auth-redis` & `MinIO` with PVCs; connect Windows Postgres via K8s `Service`/`EndpointSlice`. | PV/PVC, StorageClass, Secrets encryption, Service abstraction |
-| **4. DB Migrations** | Install **Atlas Kubernetes Operator** via Helm; configure `AtlasMigration` CRDs for `auth` and `admin` schemas + Jenkins `atlas migrate lint`. | Declarative/versioned SQL migrations, drift detection, Expand-and-Contract |
+| **4. DB Migrations** | Set up **`golang-migrate`** (`migrate/migrate`) as an **ArgoCD `PreSync` Hook `Job`** inside each project's `k8s/` folder (per schema: `auth`, `admin`, `cloudstorage`). | Versioned SQL migrations, advisory locks, Expand-and-Contract |
 | **5. Apps & Load Balancing** | Deploy `auth-service` & `cloudstorage` with `replicas: 2`, `readinessProbe`, `HPA`, `PDB`, and Ingress rules. | L4/L7 LB, autoscaling, zero-downtime rollouts |
 | **6. GitOps CI/CD** | Install **ArgoCD**. Update Jenkinsfile to build/push image (using **Kaniko** or Docker) and commit tag bump to Git. | GitOps, CI vs CD separation, image promotion |
 | **7. IaC & Hardening** | Wrap Helm add-ons in **Terraform**; add `NetworkPolicy` (zero-trust pod firewall) and resource quotas. | IaC portability, zero-trust networking |
@@ -206,7 +205,7 @@ Running K3s + `ingress-nginx` + `argocd` + `prometheus/grafana` + `jenkins` + yo
 - **Kaniko / BuildKit**: Rootless in-cluster container image builder for Jenkins (removes dependency on `/var/run/docker.sock`)
 - **Trivy**: Container image vulnerability scanner in Jenkins to block critical CVEs before deployment
 - **ArgoCD (Sync Windows & REST API)**: GitOps continuous delivery controller that auto-syncs manifests, enforces scheduled production deployment windows, and exposes APIs for `AdminMspkApps` deploy/rollback controls
-- **Atlas & Atlas Kubernetes Operator**: Cloud-native database schema migration tool and K8s operator for linting, drift detection, and GitOps-driven Postgres migrations (per schema) via `AtlasMigration` CRDs
+- **`golang-migrate` (`migrate/migrate`)**: Lightweight (~15 MB) SQL-first database migration CLI/container running as an ArgoCD `PreSync` Hook `Job` per schema (x86_64 non-AVX compatible)
 - **Prometheus**: Scrapes and stores cluster and application metrics
 - **kube-state-metrics**: Exposes Kubernetes object states (deployments, pods, HPAs) to Prometheus
 - **Grafana**: Dashboards for visualizing cluster metrics, application health, logs, and traces

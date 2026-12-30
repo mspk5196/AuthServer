@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-redis-allow-backends-only
+spec:
+  podSelector:
+    matchLabels:
+      app: auth-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: auth-server
+      ports:
+        - protocol: TCP
+          port: 6379

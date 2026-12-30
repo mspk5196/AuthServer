@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpanel-backend
+  labels:
+    app: cpanel-backend
+    app.kubernetes.io/part-of: auth-server
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: cpanel-backend
+  template:
+    metadata:
+      labels:
+        app: cpanel-backend
+        app.kubernetes.io/part-of: auth-server
+    spec:
+      containers:
+        - name: cpanel-backend
+          image: mspkapps/cpanel-backend
+          ports:
+            - containerPort: 5000
+          envFrom:
+            - secretRef:
+                name: cpanel-backend-env
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cpanel-backend
+  labels:
+    mspk.io/product: "true"
+  annotations:
+    mspk.io/name: "Auth Server (CPanel)"
+    mspk.io/admin-url: "http://cpanel-backend.apps.svc.cluster.local:5000/internal/admin"
+spec:
+  type: ClusterIP
+  selector:
+    app: cpanel-backend
+  ports:
+    - port: 5000
+      targetPort: 5000
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cpanel-backend-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cpanel-backend
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cpanel-backend-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: cpanel-backend

@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: developer-backend
+  labels:
+    app: developer-backend
+    app.kubernetes.io/part-of: auth-server
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: developer-backend
+  template:
+    metadata:
+      labels:
+        app: developer-backend
+        app.kubernetes.io/part-of: auth-server
+    spec:
+      containers:
+        - name: developer-backend
+          image: mspkapps/dev-backend
+          ports:
+            - containerPort: 5000
+          envFrom:
+            - secretRef:
+                name: dev-backend-env
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: developer-backend
+  labels:
+    mspk.io/product: "true"
+  annotations:
+    mspk.io/name: "Auth Server (Developer)"
+    mspk.io/admin-url: "http://developer-backend.apps.svc.cluster.local:5000/internal/admin"
+spec:
+  type: ClusterIP
+  selector:
+    app: developer-backend
+  ports:
+    - port: 5000
+      targetPort: 5000
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: developer-backend-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: developer-backend
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: developer-backend-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: developer-backend

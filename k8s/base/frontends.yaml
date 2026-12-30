@@ -1,0 +1,143 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpanel-frontend
+  labels:
+    app: cpanel-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cpanel-frontend
+  template:
+    metadata:
+      labels:
+        app: cpanel-frontend
+    spec:
+      containers:
+        - name: cpanel-frontend
+          image: mspkapps/cpanel-frontend
+          ports:
+            - containerPort: 4000
+          envFrom:
+            - secretRef:
+                name: cpanel-frontend-env
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 4000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cpanel-frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: cpanel-frontend
+  ports:
+    - port: 4000
+      targetPort: 4000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: developer-frontend
+  labels:
+    app: developer-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: developer-frontend
+  template:
+    metadata:
+      labels:
+        app: developer-frontend
+    spec:
+      containers:
+        - name: developer-frontend
+          image: mspkapps/dev-frontend
+          ports:
+            - containerPort: 4000
+          envFrom:
+            - secretRef:
+                name: dev-frontend-env
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 4000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: developer-frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: developer-frontend
+  ports:
+    - port: 4000
+      targetPort: 4000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: account-center-frontend
+  labels:
+    app: account-center-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: account-center-frontend
+  template:
+    metadata:
+      labels:
+        app: account-center-frontend
+    spec:
+      containers:
+        - name: account-center-frontend
+          image: mspkapps/account-center-frontend
+          ports:
+            - containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: account-center-frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: account-center-frontend
+  ports:
+    - port: 80
+      targetPort: 80

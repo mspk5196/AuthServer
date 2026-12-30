@@ -10,8 +10,8 @@ git push origin development
 git push origin-aws development
 
 # 3. Merge into test and push to origin
-# git checkout test
-# git merge development
-# git tag $env:VERSION
-# git push origin test $env:VERSION
-# git checkout development
+git checkout test
+git merge development
+git tag $env:VERSION
+git push origin test $env:VERSION
+git checkout development

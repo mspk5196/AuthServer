@@ -7,16 +7,9 @@ metadata:
 spec:
   ingressClassName: nginx
   rules:
-    - host: cpanel.mspkapps.in
+    - host: cpanel-authservices.mspkapps.in
       http:
         paths:
-          - path: /api
-            pathType: Prefix
-            backend:
-              service:
-                name: cpanel-backend
-                port:
-                  number: 5000
           - path: /
             pathType: Prefix
             backend:
@@ -24,16 +17,9 @@ spec:
                 name: cpanel-frontend
                 port:
                   number: 4000
-    - host: dev.mspkapps.in
+    - host: authservices.mspkapps.in
       http:
         paths:
-          - path: /api
-            pathType: Prefix
-            backend:
-              service:
-                name: developer-backend
-                port:
-                  number: 5000
           - path: /
             pathType: Prefix
             backend:
@@ -41,6 +27,43 @@ spec:
                 name: developer-frontend
                 port:
                   number: 4000
+    - host: auth.mspkapps.in
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: developer-frontend
+                port:
+                  number: 4000
+    - host: cpanel-backend.mspkapps.in
+      http:
+        paths:
+          - path: /api/v1/internal
+            pathType: Prefix
+            backend:
+              service:
+                name: internal-blocked
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cpanel-backend
+                port:
+                  number: 5000
+    - host: developerweb-backend.mspkapps.in
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: developer-backend
+                port:
+                  number: 5000
     - host: accounts.mspkapps.in
       http:
         paths:

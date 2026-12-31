@@ -1,9 +1,9 @@
 $ErrorActionPreference = "Stop"
-$env:VERSION = "v1.8.10"
+$env:VERSION = "v1.9.0"
 
 # 1. Stage and commit the group sync changes on development
 git add .
-git commit -m "Implemented K8s"
+git commit -m "Modified ingress in K8s"
 
 # 2. Push development to BOTH origin (MSPK-APPS) and origin-aws (mspk5196)
 git push origin development

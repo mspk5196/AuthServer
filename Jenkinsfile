@@ -65,22 +65,39 @@ pipeline {
           sh '''
             bash -lc '
               set -e
+              export PATH="/opt/bin:$PATH"
 
               echo "🔐 Loading environment variables..."
               source scripts/load-env.sh
 
-              echo "🔐 Logging into Docker Hub..."
-              echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+              echo "🔐 Configuring Docker Hub auth for BuildKit..."
+              mkdir -p ~/.docker
+              AUTH_B64=$(printf "%s:%s" "$DOCKER_USER" "$DOCKER_PASS" | base64 -w0)
+              printf "{\"auths\":{\"https://index.docker.io/v1/\":{\"auth\":\"%s\"}}}" "$AUTH_B64" > ~/.docker/config.json
 
-              echo "🏗️ Building images..."
-              docker compose \
-                -f docker/docker-compose.ci.yml \
-                build
+              build_and_push() {
+                local ctx="$1"
+                local img="$2"
+                shift 2
+                echo "🏗️ Building & pushing ${img}..."
+                buildctl build \
+                  --frontend dockerfile.v0 \
+                  --local context="$ctx" \
+                  --local dockerfile="$ctx" \
+                  "$@" \
+                  --output type=image,name="docker.io/${img}",push=true
+              }
 
-              echo "📦 Pushing images..."
-              docker compose \
-                -f docker/docker-compose.ci.yml \
-                push
+              build_and_push "Cpanel/auth-server" "mspkapps/cpanel-backend:${IMAGE_TAG}"
+              build_and_push "Cpanel/CpanelWeb" "mspkapps/cpanel-frontend:${IMAGE_TAG}" \
+                --opt "build-arg:VITE_CPANEL_API_BASE_URL=${VITE_CPANEL_API_BASE_URL}" \
+                --opt "build-arg:VITE_MAIN_PORTAL_URL=${VITE_MAIN_PORTAL_URL}"
+              build_and_push "developerWeb/Backend" "mspkapps/dev-backend:${IMAGE_TAG}"
+              build_and_push "developerWeb/authServerWeb" "mspkapps/dev-frontend:${IMAGE_TAG}" \
+                --opt "build-arg:VITE_API_BASE_URL=${VITE_API_BASE_URL}" \
+                --opt "build-arg:VITE_SUPPORT_EMAIL=${VITE_SUPPORT_EMAIL}"
+              build_and_push "AccountCenter" "mspkapps/account-center-frontend:${IMAGE_TAG}" \
+                --opt "build-arg:VITE_ACCOUNT_CENTER_API_BASE_URL=${VITE_ACCOUNT_CENTER_API_BASE_URL:-}"
             '
           '''
         }
